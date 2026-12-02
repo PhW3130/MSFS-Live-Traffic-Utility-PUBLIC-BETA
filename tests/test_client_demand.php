@@ -13,6 +13,10 @@ $private_path = ltu_demand_store_path($secret, __DIR__);
 check_demand(dirname($private_path) === rtrim(sys_get_temp_dir(), DIRECTORY_SEPARATOR)
     && strpos($private_path, __DIR__) === false,
     'Nachfrage-Cache liegt ausserhalb des Webroots');
+check_demand(ltu_source_name_is_valid('planetrack')
+    && ltu_source_name_is_valid('opensky')
+    && !ltu_source_name_is_valid('unknown'),
+    'Collector akzeptiert PlaneTrack als Quelle, aber keine unbekannten Namen');
 $circle = ltu_demand_area_from_query(array('lat' => '50.03', 'lon' => '8.57', 'dist' => '250'));
 check_demand($circle !== null && abs($circle['lat'] - 50.03) < 0.001
     && abs($circle['lon'] - 8.57) < 0.001 && $circle['radius_km'] === 250,
@@ -80,9 +84,22 @@ $private = ltu_public_region_meta($zone1['id'], array(
 check_demand(isset($private['demand_driven']) && !isset($private['center'])
     && !isset($private['bbox']) && !isset($private['radius']),
     'Oeffentliche Status-Metadaten geben keine Client-Koordinaten preis');
+$private_bad_source = ltu_public_region_meta($zone1['id'], array(
+    'demand_driven' => true, 'source' => 'must-not-be-public', 't' => 1004
+));
+check_demand(!isset($private_bad_source['source'])
+    && strpos(json_encode($private_bad_source), 'must-not-be-public') === false,
+    'Collector-Quellnamen sind auch in oeffentlichen Regions-Metadaten begrenzt');
+
 $public_sources = ltu_public_source_status(array(
     $zone1['id'] => array('source' => 'adsb.lol', 'mode' => 'demand', 't' => 1000),
     $zone1['id'] . '-adsb-fi' => array('source' => 'adsb.fi', 'mode' => 'demand', 't' => 1001),
+    $zone1['id'] . '-planetrack' => array(
+        'source' => 'planetrack', 'mode' => 'demand', 'ok' => false,
+        'http' => 401, 't' => 1004, 'api_key' => 'must-not-be-public',
+        'detail' => 'must-not-be-public either'
+    ),
+    'must-not-be-public' => array('source' => 'planetrack', 'ok' => false, 't' => 1005),
     'global' => array('source' => 'adsb.lol', 'mode' => 'global', 't' => 1002),
     'global-fallback-GF0001' => array('source' => 'adsb.lol',
                                      'mode' => 'global-fallback', 't' => 1003),
@@ -90,11 +107,17 @@ $public_sources = ltu_public_source_status(array(
 $public_log = ltu_public_status_log(array(array('region' => $zone1['id'], 'count' => 5)));
 check_demand(isset($public_sources['client-demand-adsb.lol'])
     && isset($public_sources['client-demand-adsb.fi'])
+    && isset($public_sources['client-demand-planetrack'])
+    && isset($public_sources['collector-source'])
+    && $public_sources['client-demand-planetrack']['source'] === 'planetrack'
+    && !isset($public_sources['client-demand-planetrack']['api_key'])
+    && !isset($public_sources['client-demand-planetrack']['detail'])
+    && strpos(json_encode($public_sources), 'must-not-be-public') === false
     && !isset($public_sources[$zone1['id']])
     && !isset($public_sources['global'])
     && !isset($public_sources['global-fallback-GF0001'])
     && $public_log[0]['region'] === 'client-demand',
-    'Oeffentliche Status-IDs sind anonymisiert; der alte adsb.lol-Globalpfad bleibt verborgen');
+    'Public source status adds anonymized PlaneTrack status and scrubs secret fields');
 
 $global_file = tempnam(sys_get_temp_dir(), 'ltu-global-search-');
 @unlink($global_file);

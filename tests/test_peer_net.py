@@ -1,16 +1,12 @@
-"""
-Testet das Web-Relay-Mesh (peer_net.py) OHNE Sockets und ohne echtes HTTP:
+"""Testet das Web-Relay-Mesh ohne Sockets und ohne echtes HTTP.
 
     python tests/test_peer_net.py
 
-Der Server (index.php) wird durch FakeServer gespiegelt: serverseitige
-ZUFALLS-Wahl des Ersatz-Proxys, Ketten-Failover (Ersatz down -> naechster),
-429-Yield (net_ok=false -> 120 s Pause), Erholung des Proxys, relay_push
-(nur gewaehlte UID) und relay_pull (BBox-/Kreis-Filter, stale).
-
-Geprueft wird das Client-Verhalten: Heartbeat-Payload/Antwort-Parsing,
-Rollenwechsel, Relay-Push (Rate-Limit, nur als Ersatz), Relay-Pull in der
-Fetch-Kette und die Status-Reports (SOURCES).
+FakeServer spiegelt index.php: zufaellige Wahl des Ersatz-Proxys, Ketten-
+Failover, 429-Yield (120 s Pause), Erholung des Proxys, relay_push (nur die
+gewaehlte UID) und relay_pull mit BBox-/Kreisfilter. Geprueft wird das
+Client-Verhalten: Heartbeat, Rollenwechsel, Push/Pull in der Fetch-Kette und
+die Status-Reports (SOURCES).
 """
 
 import json
@@ -44,9 +40,7 @@ pn.proxy_config = lambda: (URL, "")
 tc._page_txt_url = lambda: ""    # page.txt darf Tests nicht beeinflussen
 
 
-# =========================================================
-# Fake-Webseite (spiegelt index.php: Wahl + Relay)
-# =========================================================
+# Fake-Webseite: spiegelt index.php (Wahl + Relay)
 
 FRESH = 90          # LTU_CLIENT_FRESH
 ERSATZ_STALE = 45   # LTU_ERSATZ_STALE
@@ -219,7 +213,6 @@ AC = [{"hex": "3c0001", "callsign": "DLH123", "lat": 50.1, "lon": 8.6, "alt_baro
       {"hex": "3c0003", "callsign": "OUTSIDE", "lat": 40.0, "lon": 3.0, "alt_baro": 10000}]
 
 
-# =========================================================
 print("== Konfiguration & Basics ==")
 os.environ["LTU_MESH"] = "off"
 check(pn.mesh_config()["enabled"] is False, "LTU_MESH=off deaktiviert das Mesh")

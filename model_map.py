@@ -1,11 +1,8 @@
-"""
-Load aircraft model rules from modelmap.txt (FSLTL ModelMatchRuleSet XML).
+"""Aircraft model rules from modelmap.txt (FSLTL ModelMatchRuleSet XML).
 
-Each FSLTL variant has its own legacy aircraft.cfg title= entry (for example,
-"FSLTL A20N BAW British Airways"). SimConnect EX1 receives that full title and an
-empty livery string. Modular SimObjects do not have a unique title per livery;
-selecting one requires livery enumeration and is not implemented by this title-based
-model map yet.
+Each FSLTL variant has its own aircraft.cfg title, e.g. "FSLTL A20N BAW British
+Airways". SimConnect EX1 gets that full title and an empty livery string.
+Modular SimObjects have no title per livery, so they are not resolved here yet.
 """
 
 import os
@@ -18,11 +15,10 @@ _resolver = None
 
 
 def pick_best_model(model_name, airline_prefix=None):
-    """
-    Choose one title= string from a // separated VMR model list.
+    """Pick one title from a // separated VMR list.
 
-    Airline-specific rules use space-separated titles (FSLTL A20N BAW British Airways).
-    Type-only fallbacks use entries like FSLTL_A20N_ZZZZ as a single title.
+    Airline rules use space separated titles, type-only fallbacks are single
+    entries like FSLTL_A20N_ZZZZ.
     """
     if not model_name:
         return DEFAULT_MODEL
@@ -117,7 +113,7 @@ class ModelMapResolver:
         )
 
     def has_explicit_rule(self, type_code, callsign=None):
-        """Whether the map contains a usable exact type or airline+type rule."""
+        """True if there is a usable exact type or airline+type rule."""
         return bool(self.resolve_explicit(type_code, callsign))
 
     def is_spawnable(self, type_code, callsign=None):

@@ -1,14 +1,8 @@
-"""
-MSFS Live Traffic Utility – moderne Qt-Desktop-GUI (PySide6).
+"""Qt-Oberfläche (PySide6): Tabelle, Karte und Info-Panel.
 
-Architektur
------------
-* ``traffic_core.TrafficEngine``  : UI-unabhängige Logik (ADS-B-Polling,
-  Filter, Auswahl, Trail, Route, State-Snapshots)
-* ``msfs_ai.MsfsAiRunner``        : SimConnect/AI-Traffic-Injection (Thread)
-* ``main.py``                     : Qt-View (Dark Theme, Tabelle, Info-Panel)
-  mit ``QWebEngineView`` + Leaflet-Karte (``gui_web/``), angebunden über
-  ``QWebChannel`` (Signal/Slot-Bridge ``bridge``).
+Die Logik liegt in traffic_core (Polling, Filter) und msfs_ai (SimConnect).
+Die Karte ist gui_web/map.html in der WebEngine, angebunden über das
+Bridge-Objekt im QWebChannel.
 """
 
 # Show the splash before importing QtWebEngine, SimConnect and the traffic stack.
@@ -67,11 +61,14 @@ _bootstrap_progress(0.30, "Kartenkomponente bereit …", "Map component ready �
 from traffic_core import (
     TrafficEngine, TEXT, LANG, TILE_SERVERS, COLOR_SCHEME, APP_DIR, SOURCES,
 )
+from gate_sync import GateSyncReader
 _bootstrap_progress(0.37, "Lade Traffic-Datenkern …", "Loading traffic data core …")
 import traffic_core
+import aircraft_controls
 import peer_net
 _bootstrap_progress(0.43, "Live-Traffic-Dienste bereit …", "Traffic services ready …")
 
+import msfs_ai
 from msfs_ai import MsfsAiRunner, SIMCONNECT_AVAILABLE
 _bootstrap_progress(0.48, "Lade MSFS-Anbindung …", "Loading MSFS integration …")
 from aircraft_config import (
@@ -87,6 +84,11 @@ MAP_REQUIRED_ASSETS = (
     "map.js",
     os.path.join("leaflet", "leaflet.js"),
     os.path.join("leaflet", "leaflet.css"),
+    os.path.join("leaflet", "images", "layers.png"),
+    os.path.join("leaflet", "images", "layers-2x.png"),
+    os.path.join("leaflet", "images", "marker-icon.png"),
+    os.path.join("leaflet", "images", "marker-icon-2x.png"),
+    os.path.join("leaflet", "images", "marker-shadow.png"),
 )
 
 # Keep the map usable if MSFS starts after the app. Retry SimConnect with an
@@ -111,9 +113,17 @@ def resolve_gui_web_dir(app_dir, executable_dir=None):
         if all(os.path.isfile(os.path.join(candidate, asset))
                for asset in MAP_REQUIRED_ASSETS):
             return candidate
-    for candidate in candidates:
+    # Prefer the least-incomplete map directory over the first directory that
+    # merely contains map.html. This avoids selecting a stale shell page when a
+    # better PyInstaller _internal/gui_web bundle is present beside it.
+    ranked = []
+    for index, candidate in enumerate(candidates):
+        present = sum(os.path.isfile(os.path.join(candidate, asset))
+                      for asset in MAP_REQUIRED_ASSETS)
         if os.path.isfile(os.path.join(candidate, "map.html")):
-            return candidate
+            ranked.append((present, -index, candidate))
+    if ranked:
+        return max(ranked)[2]
     return candidates[0] if candidates else os.path.join(app_dir, "gui_web")
 
 
@@ -164,6 +174,33 @@ COMMUNITY_SETTING_KEY = "sim/community_directory"
 THEME = COLOR_SCHEME["gui_theme"]
 ICON_CFG = COLOR_SCHEME.get("aircraft_icons", {})
 
+# Snapshot the previous app defaults before QSettings restores a user's values.
+# The Settings dialog uses these as its named "Standard" preset and reference.
+STANDARD_THEME_KEYS = (
+    "main_bg", "panel_bg", "text_color", "entry_bg", "entry_fg", "btn_bg",
+    "btn_fg", "btn_disabled_bg", "label_color", "emergency_color", "accent_color",
+)
+STANDARD_THEME = {key: THEME.get(key, "#000000") for key in STANDARD_THEME_KEYS}
+STANDARD_ICONS = {
+    "size": max(12, min(64, int(ICON_CFG.get("size", 28)))),
+    "selected_size": max(16, min(80, int(ICON_CFG.get("selected_size", 34)))),
+}
+STANDARD_GRADIENT = {
+    key: tuple(value) for key, value in traffic_core.ALT_GRADIENT.items()
+}
+STANDARD_MAP_STYLE = (
+    "OpenStreetMap" if "OpenStreetMap" in TILE_SERVERS else next(iter(TILE_SERVERS))
+)
+STANDARD_PEER_NET_ENABLED = bool(
+    (COLOR_SCHEME.get("peer_net") or {}).get("enabled", True)
+)
+STANDARD_MSFS = {
+    "ai_injection_enabled": True,
+    "max_active_ai": max(0, min(200, int(msfs_ai.MAX_ACTIVE_AI))),
+    "spawn_radius_km": max(5, min(80, int(round(float(msfs_ai.MAX_SPAWN_DISTANCE_KM))))),
+    "parked_fillers": max(0, min(200, int(msfs_ai.MAX_PARKED_FILLERS))),
+}
+
 
 class MapDiagnosticPage(QWebEnginePage):
     """Persist QtWebEngine JavaScript warnings/errors to the application log."""
@@ -185,9 +222,7 @@ class MapDiagnosticPage(QWebEnginePage):
         )
 
 
-# =========================
-# BRIDGE (Python <-> JavaScript)
-# =========================
+# Brücke zwischen Python und JavaScript
 
 class Bridge(QObject):
     # Python -> JS
@@ -198,6 +233,8 @@ class Bridge(QObject):
     msfsStatus = Signal(bool)
     mapReady = Signal()
     globalSearchResult = Signal(object)
+    adminControlsReceived = Signal(object)
+    spawnCenterStalled = Signal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -208,7 +245,7 @@ class Bridge(QObject):
         self.stateReceived.emit(state_dict)
         self.stateUpdated.emit(json.dumps(state_dict, default=str))
 
-    # ---- Slots (JS -> Python) ----
+    # Slots, die JavaScript aufruft
     @Slot()
     def uiReady(self):
         log_action("map.ui_ready")
@@ -243,12 +280,11 @@ class Bridge(QObject):
 
 
 def _choose_community_folder(parent, settings, *, defer_prompts=False):
-    """Select an MSFS Community folder.
+    """Pick the MSFS Community folder.
 
-    When ``defer_prompts`` is true, interactive selection dialogs wait until
-    the main map is visible, so no simulator installation is required to start
-    the map. ``None`` means the caller should retry after showing the window; an
-    empty string means the user explicitly skipped or cancelled selection.
+    With defer_prompts the dialog waits until the map is visible, so the app can
+    start without a sim installed. None means: ask again once the window is up.
+    An empty string means the user skipped the selection.
     """
     saved = normalize_community_folder(settings.value(COMMUNITY_SETTING_KEY, ""))
     explicit_override = normalize_community_folder(os.environ.get("MSFS_COMMUNITY_PATH"))
@@ -338,9 +374,7 @@ def _choose_community_folder(parent, settings, *, defer_prompts=False):
     return selected
 
 
-# =========================
-# MAIN WINDOW
-# =========================
+# Hauptfenster
 
 class MainWindow(QMainWindow):
     def __init__(self, community_directory=None, aircraft_catalog=None,
@@ -363,14 +397,19 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(TEXT["title"][LANG])
         self.resize(1500, 900)
 
-        self.engine = TrafficEngine()
+        self.gate_sync_reader = GateSyncReader()
+        self._last_gate_sync_snapshot = self.gate_sync_reader.snapshot()
+        self.engine = TrafficEngine(gate_sync_reader=self.gate_sync_reader)
         self.runner = MsfsAiRunner(
             community_directory=self.community_directory,
             aircraft_catalog=self.aircraft_catalog,
             require_aircraft_catalog=self.require_aircraft_catalog,
+            gate_sync_reader=self.gate_sync_reader,
         )
         self.bridge = Bridge(self)
         self.bridge.window = self
+        self.bridge.spawnCenterStalled.connect(self._on_spawn_center_stalled)
+        self.runner.on_spawn_center_stalled = self.bridge.spawnCenterStalled.emit
         self.bridge.mapReady.connect(self._on_map_javascript_ready)
         self.bridge.globalSearchResult.connect(self._on_global_search_result)
         self.engine.on_state = self.bridge.deliver
@@ -380,6 +419,26 @@ class MainWindow(QMainWindow):
         self.peernet = peer_net.PeerNet()
         traffic_core.MESH = self.peernet
         self.settings = QSettings("LiveTraffic", "MSFSLiveTrafficUtility")
+        self._local_ignored_hexes = set(aircraft_controls.normalize_aircraft_hexes(
+            self.settings.value("controls/local_ignored_hex", [])
+        ))
+        self._global_ignored_hexes = set(aircraft_controls.normalize_aircraft_hexes(
+            self.settings.value("controls/global_ignored_hex", [])
+        ))
+        self._global_controls_revision = -1
+        try:
+            self._last_clear_generation = max(0, int(self.settings.value(
+                "controls/last_clear_generation", 0
+            ) or 0))
+        except (TypeError, ValueError, OverflowError):
+            self._last_clear_generation = 0
+        self._admin_controls_stop = threading.Event()
+        self._admin_controls_last_error = None
+        self.runner.set_ignored_aircraft_hexes(
+            self._local_ignored_hexes | self._global_ignored_hexes
+        )
+        self._ai_injection_preference = True
+        self._restore_saved_appearance()
         self._toast_last = None
         self._is_restoring_settings = True
 
@@ -391,11 +450,16 @@ class MainWindow(QMainWindow):
         self._restore_settings()
         self._is_restoring_settings = False
         self._build_status_leds()
+        self._gate_sync_timer = QTimer(self)
+        self._gate_sync_timer.setInterval(5000)
+        self._gate_sync_timer.timeout.connect(self._refresh_gate_sync_state)
+        self._gate_sync_timer.start()
         self._set_startup_status(0.93, TEXT["startup_ready"][LANG])
         self.peernet.start()
 
         self.bridge.stateReceived.connect(self.apply_state)
         self.bridge.msfsStatus.connect(self.msfs_ready)
+        self.bridge.adminControlsReceived.connect(self._apply_admin_controls)
         self._set_startup_status(0.96, TEXT["startup_ready"][LANG])
 
         log_action(
@@ -407,12 +471,68 @@ class MainWindow(QMainWindow):
             aircraft_catalog_required=self.require_aircraft_catalog,
         )
         threading.Thread(target=self._msfs_probe, daemon=True, name="MSFS-probe").start()
+        threading.Thread(target=self._admin_controls_loop, daemon=True,
+                         name="Admin-control-sync").start()
 
     def _set_startup_status(self, progress, message):
         if self._startup_callback is not None:
             self._startup_callback(progress, str(message))
 
-    # ---------------- UI Aufbau ----------------
+    @staticmethod
+    def _valid_hex_color(value):
+        return (isinstance(value, str) and len(value) == 7 and value.startswith("#")
+                and all(char in "0123456789abcdefABCDEF" for char in value[1:]))
+
+    @staticmethod
+    def _hex_color_rgb(value):
+        if not MainWindow._valid_hex_color(value):
+            return None
+        return tuple(int(value[index:index + 2], 16) for index in (1, 3, 5))
+
+    def _restore_saved_appearance(self):
+        """Load user-level visual preferences before the widgets are created."""
+        global QCOLOR_EMERG
+        saved_theme = self.settings.value("appearance/theme", {})
+        if isinstance(saved_theme, dict):
+            for key, value in saved_theme.items():
+                if key in THEME and self._valid_hex_color(value):
+                    THEME[key] = value
+        QCOLOR_EMERG = QColor(THEME.get("emergency_color", "#ff5252"))
+        saved_icons = self.settings.value("appearance/icons", {})
+        if isinstance(saved_icons, dict):
+            for key in ("size", "selected_size"):
+                try:
+                    if key in saved_icons:
+                        ICON_CFG[key] = max(12, min(80, int(saved_icons[key])))
+                except (TypeError, ValueError, OverflowError):
+                    pass
+        saved_gradient = self.settings.value("appearance/gradient", {})
+        if isinstance(saved_gradient, dict):
+            gradient = {}
+            for key in ("low", "mid", "high"):
+                value = saved_gradient.get(key)
+                if isinstance(value, str):
+                    value = self._hex_color_rgb(value)
+                if value is not None:
+                    gradient[key] = value
+            if gradient:
+                traffic_core.ALT_GRADIENT = traffic_core.normalize_gradient(gradient)
+
+        custom_style = TEXT["map_custom_style"][LANG]
+        tile_url = str(self.settings.value("map/custom_tile_url", "") or "").strip()
+        tile_attribution = str(
+            self.settings.value("map/custom_tile_attribution", "") or ""
+        ).strip()
+        if tile_url and tile_attribution:
+            try:
+                max_zoom = max(1, min(22, int(self.settings.value(
+                    "map/custom_tile_max_zoom", 19
+                ))))
+            except (TypeError, ValueError, OverflowError):
+                max_zoom = 19
+            TILE_SERVERS[custom_style] = (tile_url, max_zoom, tile_attribution)
+
+    # Oberfläche aufbauen
     def _build_ui(self):
         central = QWidget()
         self.setCentralWidget(central)
@@ -420,7 +540,7 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(8, 8, 8, 4)
         root.setSpacing(6)
 
-        # --- Zeile 1: Tracking ---
+        # Zeile 1: Tracking
         row1 = QHBoxLayout()
         row1.addWidget(QLabel(TEXT["flight_label"][LANG]))
         self.entry = QLineEdit("EWG51Y")
@@ -458,7 +578,7 @@ class MainWindow(QMainWindow):
         row1.addStretch(1)
         root.addLayout(row1)
 
-        # --- Zeile 2: Filter / Stil / MSFS ---
+        # Zeile 2: Filter, Stil, MSFS
         row2 = QHBoxLayout()
         self.chk_ground = QCheckBox(TEXT["hide_ground"][LANG])
         self.chk_ground.toggled.connect(lambda v: self.set_opt("hide_ground", v))
@@ -504,7 +624,7 @@ class MainWindow(QMainWindow):
         row2.addStretch(1)
         root.addLayout(row2)
 
-        # --- Zeile 3: Suche / Filter / Spuren / TCAS / Alarm / CSV ---
+        # Zeile 3: Suche, Spuren, TCAS, Alarm, CSV
         row3 = QHBoxLayout()
         row3.addWidget(QLabel(TEXT["search"][LANG]))
         self.entry_search = QLineEdit()
@@ -543,10 +663,45 @@ class MainWindow(QMainWindow):
         self.btn_csv = QPushButton(TEXT["csv_export"][LANG])
         self.btn_csv.clicked.connect(self.export_csv)
         row3.addWidget(self.btn_csv)
+
+        self.btn_settings = QPushButton("⚙ " + TEXT["settings"][LANG])
+        self.btn_settings.clicked.connect(self.open_settings)
+        row3.addWidget(self.btn_settings)
         row3.addStretch(1)
         root.addLayout(row3)
 
-        # --- Mitte: Liste | Karte | Info ---
+        # Zeile 4: Simulator steuern
+        row4 = QHBoxLayout()
+        self.btn_clear_restart = QPushButton(TEXT["clear_restart"][LANG])
+        self.btn_clear_restart.setToolTip(
+            TEXT["clear_restart_confirm"][LANG]
+        )
+        self.btn_clear_restart.clicked.connect(self.confirm_clear_and_restart)
+        row4.addWidget(self.btn_clear_restart)
+
+        self.btn_ignore_aircraft = QPushButton(TEXT["ignore_aircraft"][LANG])
+        self.btn_ignore_aircraft.setToolTip(
+            ("Speichert eine dauerhafte lokale ICAO-Hex-Ausnahme für die MSFS-Injektion. "
+             "Globale Admin-Ausnahmen gelten zusätzlich; die Kartenanzeige bleibt unverändert."
+             if LANG == "de" else
+             "Saves a persistent local ICAO-hex exclusion for MSFS injection. Global admin "
+             "exclusions also apply; the map display is unchanged.")
+        )
+        self.btn_ignore_aircraft.clicked.connect(self.ignore_selected_aircraft)
+        row4.addWidget(self.btn_ignore_aircraft)
+
+        self.btn_remove_aircraft_ignore = QPushButton(TEXT["remove_aircraft_ignore"][LANG])
+        self.btn_remove_aircraft_ignore.clicked.connect(self.remove_local_aircraft_ignore)
+        row4.addWidget(self.btn_remove_aircraft_ignore)
+        self.lbl_admin_controls = QLabel(TEXT["admin_controls_count"][LANG].format(
+            count=len(self._global_ignored_hexes)
+        ))
+        self.lbl_admin_controls.setStyleSheet("color:#8b93a7;font-size:11px;")
+        row4.addWidget(self.lbl_admin_controls)
+        row4.addStretch(1)
+        root.addLayout(row4)
+
+        # Mitte: Liste, Karte, Info
         split = QSplitter(Qt.Horizontal)
 
         self.table = QTableWidget(0, 4)
@@ -597,7 +752,7 @@ class MainWindow(QMainWindow):
         split.setStretchFactor(2, 0)
         root.addWidget(split, 1)
 
-        # --- Statusleiste ---
+        # Statusleiste
         self.status_left = QLabel(TEXT["status_ready"][LANG])
         self.status_right = QLabel("")
         sb = self.statusBar()
@@ -798,9 +953,10 @@ class MainWindow(QMainWindow):
         sc_minus = QShortcut(QKeySequence(Qt.Key_Minus), self)
         sc_minus.activated.connect(lambda: self.zoom_map(-1, source="keyboard"))
 
-    # ---------------- Status-LEDs (welcher Teil läuft / ist down) ----------------
+    # Status-LEDs: was läuft, was ist down
     LED_COMPONENTS = (("proxy", "Proxy"), ("adsb.lol", "lol"), ("adsb.fi", "fi"),
-                      ("opensky", "OSKY"), ("ersatz", "Ersatz"), ("msfs", "MSFS"))
+                      ("opensky", "OSKY"), ("planetrack", "PlaneTrack"),
+                      ("ersatz", "Ersatz"), ("msfs", "MSFS"))
 
     def _build_status_leds(self):
         wrap = QWidget()
@@ -847,17 +1003,20 @@ class MainWindow(QMainWindow):
         parts.append(TEXT["mesh_peers"][LANG].format(n=net.get("peers", 0)))
         self.lbl_role.setText(" · ".join(parts))
 
-    # ---------------- Aktionen ----------------
+    # Aktionen
     def start_live_map(self):
         """Keep live ADS-B map mode running regardless of MSFS availability."""
-        self.chk_all.setChecked(True)
+        show_all = self.chk_all.isChecked()
         self.engine.start(None)
+        # TrafficEngine.start(None) defaults the live map to all aircraft; retain
+        # the user's explicit preference restored from QSettings instead.
+        self.engine.options["show_all"] = show_all
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(True)
         status_key = ("map_load_failed" if self._map_load_success is False
                       else "live_mode")
         self.status_left.setText(TEXT[status_key][LANG])
-        log_action("live_map.autostart", show_all=True,
+        log_action("live_map.autostart", show_all=show_all,
                    msfs_available=SIMCONNECT_AVAILABLE)
 
     def set_opt(self, key, value):
@@ -872,6 +1031,171 @@ class MainWindow(QMainWindow):
     def clear_trail(self):
         log_action("ui.trail_cleared")
         self.engine.clear_trail()
+
+    def confirm_clear_and_restart(self):
+        reply = QMessageBox.question(
+            self,
+            TEXT["clear_restart_title"][LANG],
+            TEXT["clear_restart_confirm"][LANG],
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            log_action("ui.clear_restart_cancelled")
+            self.status_left.setText(TEXT["clear_restart_cancelled"][LANG])
+            return False
+        self._clear_and_restart(source="local")
+        return True
+
+    def _clear_and_restart(self, source="local"):
+        """Reset the desktop traffic state and ask the SimConnect worker to clear AI."""
+        self.chk_all.setChecked(True)
+        self.engine.clear_all_and_restart()
+        self.runner.request_clear_and_restart(source=source)
+        self.btn_start.setEnabled(False)
+        self.btn_stop.setEnabled(True)
+        self.status_left.setText(TEXT["clear_restart_done"][LANG])
+        log_action("ui.clear_restart_applied", source=source)
+
+    def _persist_local_aircraft_ignores(self):
+        values = sorted(self._local_ignored_hexes)
+        self.settings.setValue("controls/local_ignored_hex", values)
+        self.settings.sync()
+        self.runner.set_ignored_aircraft_hexes(
+            self._local_ignored_hexes | self._global_ignored_hexes
+        )
+
+    def ignore_selected_aircraft(self):
+        selected = self.engine.selected
+        info = ((self.engine._last_info.get(selected)
+                 or self.engine._markers.get(selected)) if selected else None) or {}
+        default_hex = aircraft_controls.normalize_aircraft_hex(info.get("hex"))
+        value, accepted = QInputDialog.getText(
+            self,
+            TEXT["ignore_aircraft_title"][LANG],
+            TEXT["ignore_aircraft_prompt"][LANG],
+            QLineEdit.EchoMode.Normal,
+            default_hex,
+        )
+        if not accepted:
+            return False
+        hex_code = aircraft_controls.normalize_aircraft_hex(value)
+        if not hex_code:
+            QMessageBox.warning(
+                self,
+                TEXT["ignore_aircraft_title"][LANG],
+                TEXT["ignore_aircraft_invalid"][LANG],
+            )
+            return False
+        if hex_code in self._local_ignored_hexes:
+            self.status_left.setText(
+                f"{TEXT['ignore_aircraft_exists'][LANG]} {hex_code}"
+            )
+            return True
+        self._local_ignored_hexes.add(hex_code)
+        self._persist_local_aircraft_ignores()
+        self.status_left.setText(
+            f"{TEXT['ignore_aircraft_added'][LANG]} {hex_code}"
+        )
+        log_action("ui.aircraft_added_to_local_ignore_list", aircraft_hex=hex_code)
+        return True
+
+    def remove_local_aircraft_ignore(self):
+        values = sorted(self._local_ignored_hexes)
+        if not values:
+            self.status_left.setText(TEXT["ignore_aircraft_none"][LANG])
+            return False
+        selected, accepted = QInputDialog.getItem(
+            self,
+            TEXT["ignore_aircraft_title"][LANG],
+            TEXT["ignore_aircraft_remove_prompt"][LANG],
+            values,
+            0,
+            False,
+        )
+        if not accepted:
+            return False
+        hex_code = aircraft_controls.normalize_aircraft_hex(selected)
+        if not hex_code or hex_code not in self._local_ignored_hexes:
+            return False
+        self._local_ignored_hexes.remove(hex_code)
+        self._persist_local_aircraft_ignores()
+        if hex_code in self._global_ignored_hexes:
+            message = TEXT["ignore_aircraft_global_still_active"][LANG]
+        else:
+            message = TEXT["ignore_aircraft_removed"][LANG]
+        self.status_left.setText(f"{message} {hex_code}")
+        log_action("ui.aircraft_removed_from_local_ignore_list", aircraft_hex=hex_code,
+                   still_ignored_globally=hex_code in self._global_ignored_hexes)
+        return True
+
+    def _admin_controls_loop(self):
+        """Poll public shared controls off the GUI thread and emit only changes."""
+        previous_signature = None
+        while not self._admin_controls_stop.is_set():
+            try:
+                state = aircraft_controls.fetch_global_control_state()
+                if state is not None:
+                    signature = (
+                        state["revision"], tuple(state["ignored_hex"]),
+                        state["clear_generation"], state["clear_issued_at"],
+                    )
+                    if signature != previous_signature and not self._closing:
+                        self.bridge.adminControlsReceived.emit(state)
+                        previous_signature = signature
+                    if self._admin_controls_last_error is not None:
+                        log_action("admin_controls.sync_recovered")
+                        self._admin_controls_last_error = None
+            except Exception as exc:
+                error = str(exc)
+                if error != self._admin_controls_last_error:
+                    log_action("admin_controls.sync_failed", error=error)
+                    self._admin_controls_last_error = error
+            self._admin_controls_stop.wait(aircraft_controls.CONTROL_SYNC_INTERVAL_SEC)
+
+    @Slot(object)
+    def _apply_admin_controls(self, payload):
+        if not isinstance(payload, dict):
+            return
+        state = aircraft_controls.normalize_control_state({
+            "ok": True,
+            "revision": payload.get("revision"),
+            "ignored_hex": payload.get("ignored_hex"),
+            "clear_generation": payload.get("clear_generation"),
+            "clear_issued_at": payload.get("clear_issued_at"),
+            "now": payload.get("server_now", payload.get("now")),
+        })
+        if state is None or state["revision"] < self._global_controls_revision:
+            return
+
+        self._global_controls_revision = state["revision"]
+        self._global_ignored_hexes = set(state["ignored_hex"])
+        self.settings.setValue(
+            "controls/global_ignored_hex", sorted(self._global_ignored_hexes)
+        )
+        self.settings.sync()
+        self.runner.set_ignored_aircraft_hexes(
+            self._local_ignored_hexes | self._global_ignored_hexes
+        )
+        self.lbl_admin_controls.setText(TEXT["admin_controls_count"][LANG].format(
+            count=len(self._global_ignored_hexes)
+        ))
+        log_action("admin_controls.state_applied", revision=state["revision"],
+                   ignored_count=len(self._global_ignored_hexes),
+                   clear_generation=state["clear_generation"])
+
+        generation = state["clear_generation"]
+        if generation <= self._last_clear_generation:
+            return
+        self._last_clear_generation = generation
+        self.settings.setValue("controls/last_clear_generation", generation)
+        self.settings.sync()
+        if aircraft_controls.clear_command_is_recent(state):
+            self._clear_and_restart(source="admin")
+        else:
+            log_action("admin_controls.clear_restart_ignored", reason="command_expired",
+                       generation=generation,
+                       issued_at=state["clear_issued_at"], server_now=state["server_now"])
 
     def zoom_map(self, delta, source="button"):
         log_action("ui.map_zoom", delta=delta, source=source)
@@ -893,6 +1217,17 @@ class MainWindow(QMainWindow):
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(False)
         self.status_left.setText(TEXT["tracking_stopped"][LANG])
+
+    def _refresh_gate_sync_state(self):
+        """Refresh gate markers even when the traffic poller is stopped."""
+        gates = self.gate_sync_reader.snapshot()
+        if gates == self._last_gate_sync_snapshot:
+            return
+
+        self._last_gate_sync_snapshot = gates
+        state = self.engine.state()
+        state["gates"] = gates
+        self.bridge.deliver(state)
 
     def apply_map_style(self, name):
         entry = TILE_SERVERS.get(name)
@@ -919,10 +1254,292 @@ class MainWindow(QMainWindow):
             "selected_size": int(ICON_CFG.get("selected_size", 34)),
             "label_color": THEME.get("label_color", "#f2f4fa"),
             "accent": THEME.get("accent_color", "#4da3ff"),
+            "emergency_color": THEME.get("emergency_color", "#ff5252"),
         }))
+
+    def _settings_dialog_values(self):
+        """Build the editable view without writing secrets to the action log."""
+        source = traffic_core.traffic_source_config()
+        proxy = traffic_core.proxy_preferences()
+        mesh = peer_net.mesh_config()
+        map_style = self.combo_style.currentText()
+        tile_url, tile_max_zoom, tile_attribution = TILE_SERVERS.get(
+            map_style, next(iter(TILE_SERVERS.values()))
+        )
+        options = self.engine.options
+        theme_keys = STANDARD_THEME_KEYS
+        values = {
+            "planetrack_api_key": source["planetrack_api_key"],
+            "planetrack_radius_nm": source["planetrack_radius_nm"],
+            "proxy_enabled": bool(proxy["enabled"]),
+            "proxy_url": proxy["url"],
+            "proxy_token": proxy["token"],
+            "peer_net_enabled": mesh["enabled"],
+            "peer_net_name": mesh["name"],
+            "map_style": map_style,
+            "tile_url": tile_url,
+            "tile_max_zoom": tile_max_zoom,
+            "tile_attribution": tile_attribution,
+            "center_lat": (options.get("center") or [50.033, 8.570])[0],
+            "center_lon": (options.get("center") or [50.033, 8.570])[1],
+            "zoom": options.get("zoom", 7),
+            "theme": {key: THEME.get(key, "#000000") for key in theme_keys},
+            "gradient": dict(traffic_core.ALT_GRADIENT),
+            "icon_size": ICON_CFG.get("size", 28),
+            "selected_icon_size": ICON_CFG.get("selected_size", 34),
+            "filters": {key: options.get(key) for key in (
+                "show_all", "follow", "labels", "route", "hide_ground", "trails",
+                "tcas", "alerts",
+            )},
+            "min_alt": options.get("min_alt") or 0,
+            "refresh_interval_sec": options.get("refresh_interval_sec", self.engine.REFRESH_SEC),
+            "airline_filter": options.get("airline", ""),
+            "type_filter": options.get("type_filter", ""),
+            "community_directory": self.community_directory,
+            "ai_injection_enabled": self._ai_injection_preference,
+            "max_active_ai": msfs_ai.MAX_ACTIVE_AI,
+            "spawn_radius_km": msfs_ai.MAX_SPAWN_DISTANCE_KM,
+            "parked_fillers": msfs_ai.MAX_PARKED_FILLERS,
+            "simconnect_dll": os.environ.get("MSFS_SIMCONNECT_DLL", ""),
+        }
+        default_style = (STANDARD_MAP_STYLE if STANDARD_MAP_STYLE in TILE_SERVERS
+                         else next(iter(TILE_SERVERS)))
+        default_tile_url, default_max_zoom, default_attribution = TILE_SERVERS[default_style]
+        values["standard_values"] = {
+            "planetrack_api_key": "",
+            "planetrack_radius_nm": 40,
+            "proxy_enabled": True,
+            "proxy_url": "",
+            "proxy_token": "",
+            "peer_net_enabled": STANDARD_PEER_NET_ENABLED,
+            "peer_net_name": "",
+            "map_style": default_style,
+            "tile_url": default_tile_url,
+            "tile_max_zoom": default_max_zoom,
+            "tile_attribution": default_attribution,
+            "center_lat": 50.033,
+            "center_lon": 8.570,
+            "zoom": 7,
+            "theme": dict(STANDARD_THEME),
+            "gradient": dict(STANDARD_GRADIENT),
+            "icon_size": STANDARD_ICONS["size"],
+            "selected_icon_size": STANDARD_ICONS["selected_size"],
+            "filters": {
+                "show_all": True, "follow": True, "labels": True, "route": True,
+                "hide_ground": False, "trails": False, "tcas": False, "alerts": True,
+            },
+            "min_alt": 0,
+            "refresh_interval_sec": self.engine.REFRESH_SEC,
+            "airline_filter": "",
+            "type_filter": "",
+            "community_directory": "",
+            **STANDARD_MSFS,
+            "simconnect_dll": "",
+        }
+        return values
+
+    def open_settings(self):
+        from settings_dialog import SettingsDialog
+
+        dialog = SettingsDialog(
+            self._settings_dialog_values(), TILE_SERVERS, language=LANG, parent=self
+        )
+        if not dialog.exec():
+            return
+        self._apply_user_settings(dialog.values())
+
+    def _apply_user_settings(self, values):
+        """Persist and apply a complete preferences snapshot from the settings dialog."""
+        global QCOLOR_EMERG
+        community_raw = str(values.get("community_directory") or "").strip()
+        community_path = normalize_community_folder(community_raw) if community_raw else ""
+        if community_raw and not community_path:
+            QMessageBox.warning(
+                self, TEXT["settings"][LANG], TEXT["community_invalid"][LANG]
+            )
+            return False
+        simconnect_dll = str(values.get("simconnect_dll") or "").strip()
+        old_simconnect_dll = os.environ.get("MSFS_SIMCONNECT_DLL", "")
+        if (simconnect_dll and simconnect_dll != old_simconnect_dll
+                and not os.path.isfile(os.path.expandvars(os.path.expanduser(simconnect_dll)))):
+            QMessageBox.warning(
+                self, TEXT["settings"][LANG],
+                ("Die ausgewählte SimConnect-DLL wurde nicht gefunden."
+                 if LANG == "de" else "The selected SimConnect DLL was not found."),
+            )
+            return False
+
+        style_name = str(values.get("map_style") or self.combo_style.currentText())
+        custom_style = TEXT["map_custom_style"][LANG]
+        if style_name == custom_style:
+            TILE_SERVERS[style_name] = (
+                str(values.get("tile_url") or "").strip(),
+                max(1, min(22, int(values.get("tile_max_zoom", 19)))),
+                str(values.get("tile_attribution") or "").strip(),
+            )
+        if style_name not in TILE_SERVERS:
+            QMessageBox.warning(
+                self, TEXT["settings"][LANG],
+                ("Der gewählte Kartenstil ist nicht verfügbar."
+                 if LANG == "de" else "The selected map style is unavailable."),
+            )
+            return False
+
+        theme = dict(values.get("theme") or {})
+        theme = {key: value for key, value in theme.items()
+                 if key in THEME and self._valid_hex_color(value)}
+        gradient_rgb = {
+            key: self._hex_color_rgb(color)
+            for key, color in (values.get("gradient_hex") or {}).items()
+            if key in ("low", "mid", "high")
+        }
+        if len(gradient_rgb) != 3 or any(color is None for color in gradient_rgb.values()):
+            QMessageBox.warning(
+                self, TEXT["settings"][LANG],
+                ("Bitte prüfe die Höhen-Gradient-Farben."
+                 if LANG == "de" else "Please check the altitude gradient colors."),
+            )
+            return False
+
+        community_changed = community_path != self.community_directory
+        dll_changed = simconnect_dll != old_simconnect_dll
+        s = self.settings
+        s.setValue("traffic/planetrack_api_key", values["planetrack_api_key"])
+        s.setValue("traffic/planetrack_radius_nm", values["planetrack_radius_nm"])
+        s.setValue("traffic/refresh_interval_sec", values["refresh_interval_sec"])
+        s.setValue("network/proxy_enabled", bool(values["proxy_enabled"]))
+        s.setValue("network/proxy_url", values["proxy_url"])
+        s.setValue("network/proxy_token", values["proxy_token"])
+        s.setValue("network/peer_net_enabled", bool(values["peer_net_enabled"]))
+        s.setValue("network/peer_net_name", values["peer_net_name"])
+        s.setValue("map_style", style_name)
+        if style_name == custom_style:
+            s.setValue("map/custom_tile_url", values["tile_url"])
+            s.setValue("map/custom_tile_attribution", values["tile_attribution"])
+            s.setValue("map/custom_tile_max_zoom", values["tile_max_zoom"])
+        s.setValue("center", [float(values["center_lat"]), float(values["center_lon"])])
+        s.setValue("zoom", int(values["zoom"]))
+        s.setValue("appearance/theme", theme)
+        s.setValue("appearance/gradient", gradient_rgb)
+        s.setValue("appearance/icons", {
+            "size": int(values["icon_size"]),
+            "selected_size": int(values["selected_icon_size"]),
+        })
+        filters = dict(values.get("filters") or {})
+        for key in ("show_all", "follow", "labels", "route", "hide_ground",
+                    "trails", "tcas", "alerts"):
+            s.setValue(key, bool(filters.get(key)))
+        s.setValue("min_alt", int(values.get("min_alt") or 0))
+        s.setValue("search", str(self.entry_search.text() or ""))
+        s.setValue("airline_filter", values["airline_filter"])
+        s.setValue("type_filter", values["type_filter"])
+        s.setValue("sim/community_directory", community_path)
+        s.setValue("sim/ai_injection_enabled", bool(values["ai_injection_enabled"]))
+        s.setValue("sim/max_active_ai", int(values["max_active_ai"]))
+        s.setValue("sim/spawn_radius_km", float(values["spawn_radius_km"]))
+        s.setValue("sim/parked_fillers", int(values["parked_fillers"]))
+        s.setValue("sim/simconnect_dll", simconnect_dll)
+        s.sync()
+
+        traffic_core.configure_runtime_settings(
+            planetrack_api_key=values["planetrack_api_key"],
+            planetrack_radius_nm=int(values["planetrack_radius_nm"]),
+            proxy_enabled=bool(values["proxy_enabled"]),
+            proxy_url=str(values["proxy_url"] or ""),
+            proxy_token=str(values["proxy_token"] or ""),
+            peer_net_enabled=bool(values["peer_net_enabled"]),
+            peer_net_name=str(values["peer_net_name"] or ""),
+        )
+        mesh_settings = peer_net.mesh_config()
+        if self.peernet._running and not mesh_settings["enabled"]:
+            threading.Thread(
+                target=self.peernet.reconfigure, args=(mesh_settings,), daemon=True,
+                name="Peer-mesh-reconfigure",
+            ).start()
+        else:
+            self.peernet.reconfigure(mesh_settings)
+
+        THEME.update(theme)
+        QCOLOR_EMERG = QColor(THEME.get("emergency_color", "#ff5252"))
+        ICON_CFG["size"] = int(values["icon_size"])
+        ICON_CFG["selected_size"] = int(values["selected_icon_size"])
+        traffic_core.ALT_GRADIENT = traffic_core.normalize_gradient(gradient_rgb)
+        self.setStyleSheet(build_qss())
+
+        self.engine.options.update({
+            key: bool(filters.get(key))
+            for key in ("show_all", "follow", "labels", "route", "hide_ground",
+                        "trails", "tcas", "alerts")
+        })
+        self.engine.options["min_alt"] = values.get("min_alt") or None
+        self.engine.options["airline"] = str(values.get("airline_filter") or "")
+        self.engine.options["type_filter"] = str(values.get("type_filter") or "")
+        self.engine.options["refresh_interval_sec"] = float(values["refresh_interval_sec"])
+        self.engine.options["center"] = [float(values["center_lat"]), float(values["center_lon"])]
+        self.engine.options["zoom"] = int(values["zoom"])
+        self.engine.options["bounds"] = None
+        self.engine._center_cmd = None
+        self.engine._zoom_cmd = 0
+        self._is_restoring_settings = True
+        try:
+            for key, widget in (
+                ("show_all", self.chk_all), ("follow", self.chk_follow),
+                ("labels", self.chk_labels), ("route", self.chk_route),
+                ("hide_ground", self.chk_ground), ("trails", self.chk_trails),
+                ("tcas", self.chk_tcas), ("alerts", self.chk_alerts),
+            ):
+                widget.setChecked(bool(filters.get(key)))
+            self.spin_alt.setValue(int(values.get("min_alt") or 0))
+            self.entry_airline.setText(str(values.get("airline_filter") or ""))
+            self.entry_type.setText(str(values.get("type_filter") or ""))
+            self.combo_style.setCurrentText(style_name)
+        finally:
+            self._is_restoring_settings = False
+
+        self._ai_injection_preference = bool(values["ai_injection_enabled"])
+        msfs_ai.MAX_ACTIVE_AI = max(0, min(200, int(values["max_active_ai"])))
+        msfs_ai.MAX_SPAWN_DISTANCE_KM = max(5.0, min(80.0, float(values["spawn_radius_km"])))
+        msfs_ai.MAX_PARKED_FILLERS = max(0, min(200, int(values["parked_fillers"])))
+        if simconnect_dll:
+            os.environ["MSFS_SIMCONNECT_DLL"] = simconnect_dll
+        else:
+            os.environ.pop("MSFS_SIMCONNECT_DLL", None)
+        self.runner.set_ai_injection_enabled(self._ai_injection_preference)
+        self.chk_msfs.setChecked(self._ai_injection_preference)
+        if self.runner.available and self._ai_injection_preference:
+            self.runner.start()
+
+        if style_name == custom_style:
+            self.combo_style.setCurrentText(style_name)
+        self.push_settings()
+        try:
+            self.bridge.deliver(self.engine.state())
+        except Exception:
+            pass
+        log_action(
+            "settings.user_preferences_applied",
+            map_style=style_name,
+            peer_net_enabled=bool(values["peer_net_enabled"]),
+            ai_injection_enabled=self._ai_injection_preference,
+            community_path_changed=community_changed,
+            simconnect_dll_changed=dll_changed,
+        )
+        if community_changed or dll_changed:
+            QMessageBox.information(
+                self, TEXT["settings"][LANG],
+                ("Einstellungen gespeichert. Änderungen am Community-Ordner oder an der "
+                 "SimConnect-DLL werden nach einem Neustart wirksam."
+                 if LANG == "de" else
+                 "Settings saved. Community folder or SimConnect DLL changes take effect "
+                 "after restarting the app."),
+            )
+        else:
+            self.status_left.setText(TEXT["settings"][LANG])
+        return True
 
     def toggle_msfs(self, on):
         enabled = bool(on)
+        self._ai_injection_preference = enabled
         log_action("ui.msfs_toggle", enabled=enabled)
         self.runner.set_ai_injection_enabled(enabled)
         # Keep the SimConnect worker alive for own-position/TCAS updates even
@@ -930,7 +1547,7 @@ class MainWindow(QMainWindow):
         if self.runner.available:
             self.runner.start()
 
-    # ---------------- Suche / Export / Alarme ----------------
+    # Suche, Export, Alarme
     def on_search_text_changed(self, text):
         self.set_opt("search", text)
         active = self._active_global_search
@@ -1055,6 +1672,33 @@ class MainWindow(QMainWindow):
         self.status_left.setText(
             f"{TEXT['csv_saved'][LANG]} {path} ({len(rows) - 1} {TEXT['csv_rows'][LANG]})")
 
+    @Slot(object)
+    def _on_spawn_center_stalled(self, alert):
+        """Show a one-shot warning when the MSFS traffic center stays still."""
+        alert = alert if isinstance(alert, dict) else {}
+        try:
+            stationary_sec = max(0.0, float(
+                alert.get("stationary_sec", msfs_ai.SPAWN_CENTER_STALL_SEC)
+            ))
+        except (TypeError, ValueError, OverflowError):
+            stationary_sec = float(msfs_ai.SPAWN_CENTER_STALL_SEC)
+        if not math.isfinite(stationary_sec):
+            stationary_sec = float(msfs_ai.SPAWN_CENTER_STALL_SEC)
+        minutes = max(1, int(stationary_sec // 60.0))
+        log_action("ui.spawn_center_stall_alert",
+                   stationary_sec=round(stationary_sec, 1),
+                   latitude=alert.get("latitude"),
+                   longitude=alert.get("longitude"))
+        try:
+            QApplication.beep()
+        except Exception as exc:
+            log_action("ui.spawn_center_stall_beep_failed", error=str(exc))
+        message = TEXT["spawn_center_stalled"][LANG].format(
+            minutes=minutes,
+            restart_button=TEXT["clear_restart"][LANG],
+        )
+        self.show_toast(message, ms=12_000)
+
     def emergency_alert(self, alert):
         """Notfall im Sichtbereich: Toast + Ton."""
         try:
@@ -1082,7 +1726,7 @@ class MainWindow(QMainWindow):
         self._toast_last = lbl
         QTimer.singleShot(ms, lbl.deleteLater)
 
-    # ---------------- Einstellungen (QSettings) ----------------
+    # Einstellungen speichern und laden
     @staticmethod
     def _as_bool(v, default=False):
         if isinstance(v, bool):
@@ -1099,6 +1743,32 @@ class MainWindow(QMainWindow):
                 self.restoreGeometry(geo)
             except Exception:
                 pass
+
+        # Apply user-owned direct-fallback/network preferences before the mesh
+        # starts. Secrets stay in QSettings and are never included in logs.
+        runtime = {}
+        mappings = (
+            ("traffic/planetrack_api_key", "planetrack_api_key", str),
+            ("traffic/planetrack_radius_nm", "planetrack_radius_nm", int),
+            ("network/proxy_url", "proxy_url", str),
+            ("network/proxy_token", "proxy_token", str),
+            ("network/peer_net_name", "peer_net_name", str),
+        )
+        for key, runtime_key, converter in mappings:
+            value = s.value(key, None)
+            if value is not None:
+                try:
+                    runtime[runtime_key] = converter(value)
+                except (TypeError, ValueError, OverflowError):
+                    pass
+        for key, runtime_key in (("network/proxy_enabled", "proxy_enabled"),
+                                 ("network/peer_net_enabled", "peer_net_enabled")):
+            value = s.value(key, None)
+            if value is not None:
+                runtime[runtime_key] = self._as_bool(value, True)
+        traffic_core.configure_runtime_settings(**runtime)
+        self.peernet.reconfigure(peer_net.mesh_config())
+
         center = s.value("center")
         if isinstance(center, (list, tuple)) and len(center) == 2:
             try:
@@ -1109,12 +1779,13 @@ class MainWindow(QMainWindow):
             zoom = s.value("zoom")
             if zoom is not None:
                 self.engine.options["zoom"] = max(2, min(20, int(float(zoom))))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             pass
         style = s.value("map_style")
         if style in TILE_SERVERS:
             self.combo_style.setCurrentText(style)
-        self.chk_all.setChecked(self._as_bool(s.value("show_all")))
+
+        self.chk_all.setChecked(self._as_bool(s.value("show_all"), True))
         self.chk_follow.setChecked(self._as_bool(s.value("follow"), True))
         self.chk_labels.setChecked(self._as_bool(s.value("labels"), True))
         self.chk_route.setChecked(self._as_bool(s.value("route"), True))
@@ -1126,12 +1797,48 @@ class MainWindow(QMainWindow):
             min_alt = int(float(s.value("min_alt") or 0))
             if min_alt > 0:
                 self.spin_alt.setValue(min_alt)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             pass
+        self.entry_search.setText(str(s.value("search", "") or ""))
+        self.entry_airline.setText(str(s.value("airline_filter", "") or ""))
+        self.entry_type.setText(str(s.value("type_filter", "") or ""))
+        try:
+            interval = float(s.value("traffic/refresh_interval_sec", 2.0))
+            self.engine.options["refresh_interval_sec"] = max(1.0, min(30.0, interval))
+        except (TypeError, ValueError, OverflowError):
+            self.engine.options["refresh_interval_sec"] = self.engine.REFRESH_SEC
+
+        self._ai_injection_preference = self._as_bool(
+            s.value("sim/ai_injection_enabled", True), True
+        )
+        self.runner.set_ai_injection_enabled(self._ai_injection_preference)
+        try:
+            msfs_ai.MAX_ACTIVE_AI = max(
+                0, min(200, int(s.value("sim/max_active_ai", msfs_ai.MAX_ACTIVE_AI)))
+            )
+            msfs_ai.MAX_SPAWN_DISTANCE_KM = max(
+                5.0, min(80.0, float(s.value(
+                    "sim/spawn_radius_km", msfs_ai.MAX_SPAWN_DISTANCE_KM
+                )))
+            )
+            msfs_ai.MAX_PARKED_FILLERS = max(
+                0, min(200, int(s.value("sim/parked_fillers", msfs_ai.MAX_PARKED_FILLERS)))
+            )
+        except (TypeError, ValueError, OverflowError):
+            pass
+        saved_dll = s.value("sim/simconnect_dll", None)
+        if saved_dll is not None:
+            saved_dll = str(saved_dll or "").strip()
+            if saved_dll:
+                os.environ["MSFS_SIMCONNECT_DLL"] = saved_dll
+            else:
+                os.environ.pop("MSFS_SIMCONNECT_DLL", None)
+
         log_action("settings.restored", map_style=self.combo_style.currentText(),
                    options={key: self.engine.options.get(key) for key in (
                        "center", "zoom", "show_all", "follow", "labels", "route",
-                       "hide_ground", "trails", "tcas", "alerts", "min_alt")})
+                       "hide_ground", "trails", "tcas", "alerts", "min_alt",
+                       "refresh_interval_sec")})
 
     def _save_settings(self):
         log_action("settings.save_started")
@@ -1148,11 +1855,18 @@ class MainWindow(QMainWindow):
                     "hide_ground", "trails", "tcas", "alerts"):
             s.setValue(key, bool(opts.get(key)))
         s.setValue("min_alt", int(opts.get("min_alt") or 0))
+        s.setValue("search", str(opts.get("search") or ""))
+        s.setValue("airline_filter", str(opts.get("airline") or ""))
+        s.setValue("type_filter", str(opts.get("type_filter") or ""))
+        s.setValue("traffic/refresh_interval_sec",
+                    float(opts.get("refresh_interval_sec", self.engine.REFRESH_SEC)))
+        s.setValue("sim/ai_injection_enabled", bool(self._ai_injection_preference))
         s.sync()
         log_action("settings.saved", map_style=self.combo_style.currentText(),
                    options={key: opts.get(key) for key in (
                        "center", "zoom", "show_all", "follow", "labels", "route",
-                       "hide_ground", "trails", "tcas", "alerts", "min_alt")})
+                       "hide_ground", "trails", "tcas", "alerts", "min_alt",
+                       "refresh_interval_sec")})
 
     def _msfs_probe(self):
         """Connect to MSFS now, and retry in the background if it is not open yet."""
@@ -1207,7 +1921,10 @@ class MainWindow(QMainWindow):
         if ok:
             self.lbl_msfs.setText(TEXT["msfs_on"][LANG])
             self.chk_msfs.setEnabled(True)
-            self.chk_msfs.setChecked(True)
+            self.chk_msfs.setChecked(self._ai_injection_preference)
+            self.runner.set_ai_injection_enabled(self._ai_injection_preference)
+            if self._ai_injection_preference:
+                self.runner.start()
         else:
             self.lbl_msfs.setText(TEXT["msfs_off"][LANG])
 
@@ -1233,7 +1950,7 @@ class MainWindow(QMainWindow):
         self.chk_follow.setChecked(True)
         self.zoom_map(3, source="table_double_click")
 
-    # ---------------- State -> UI ----------------
+    # State in die Oberfläche übernehmen
     def apply_state(self, st):
         """Render an engine snapshot without letting bad ADS-B data kill the UI."""
         try:
@@ -1310,6 +2027,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         self._closing = True
         self._msfs_probe_stop.set()
+        self._admin_controls_stop.set()
         self._active_global_search = None
         log_action("application.window_close_requested")
         self._save_settings()
@@ -1319,9 +2037,7 @@ class MainWindow(QMainWindow):
         event.accept()
 
 
-# =========================
-# INFO-HTML
-# =========================
+# HTML fürs Info-Panel
 
 def _safe_float(value):
     """Convert untrusted numeric API fields without accepting NaN/Infinity."""
@@ -1418,9 +2134,7 @@ def info_html(d):
     return "".join(parts)
 
 
-# =========================
-# QSS (Dark Theme aus colors.json)
-# =========================
+# Stylesheet, Farben aus colors.json
 
 def build_qss():
     t = THEME
@@ -1465,14 +2179,12 @@ def build_qss():
     """
 
 
-QCOLOR_EMERG = QColor("#ff5252")
+QCOLOR_EMERG = QColor(THEME.get("emergency_color", "#ff5252"))
 QCOLOR_GROUND = QColor("#8f9aa8")
 _bootstrap_progress(0.56, "Interface bereit …", "Interface ready …")
 
 
-# =========================
-# MAIN
-# =========================
+# Start
 
 def main(app=None, splash=None):
     log_session = start_file_logging("MSFS Live Traffic Utility")

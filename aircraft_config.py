@@ -65,11 +65,11 @@ def _existing_dirs(paths):
 
 
 def discover_community_folders(environ=None, appdata=None, local_app_data=None):
-    """Find installed Community folders from MSFS package settings and common paths.
+    """Community-Ordner aus den MSFS-Paketeinstellungen und üblichen Pfaden.
 
-    MSFS Steam installs normally record InstalledPackagesPath in UserCfg.opt;
-    Store installs commonly keep Packages under LocalCache. The environment
-    overrides are useful for portable installs and troubleshooting.
+    Steam schreibt InstalledPackagesPath in UserCfg.opt, der Store legt
+    Packages meist unter LocalCache. Die Env-Overrides helfen bei portablen
+    Installationen und beim Debuggen.
     """
     env = os.environ if environ is None else environ
     explicit = normalize_community_folder(env.get("MSFS_COMMUNITY_PATH", ""))

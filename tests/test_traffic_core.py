@@ -291,7 +291,8 @@ def main():
                   "status", "net"}
     check(need_state <= set(st.keys()), f"State-Keys vollständig: {sorted(need_state - set(st.keys())) or 'ok'}")
     need_ac = {"call", "lat", "lon", "hdg", "color", "kind", "ground", "emerg",
-               "selected", "label", "alt", "gs", "type"}
+               "selected", "label", "alt", "gs", "type", "predicted",
+               "prediction_remaining_sec"}
     check(need_ac <= set(by_call["DLH123"].keys()), "Aircraft-Keys vollständig")
 
     print("== Provider-Rate-Limit und Retry-After ==")

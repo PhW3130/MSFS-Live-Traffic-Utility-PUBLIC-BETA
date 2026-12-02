@@ -1,38 +1,18 @@
-"""
-peer_net.py
-===========
-Peer-Mesh für MSFS Live Traffic Utility – **komplett über die Webseite**
-(index.php).  Es gibt keine direkten Verbindungen zwischen Clients,
-keine UDP/TCP-Sockets, keine Ports: alles läuft als normale ausgehende
-HTTP-Aufrufe über den Proxy (http oder https, je nach Server).  Router-/Firewall-Konfiguration entfällt.
+"""Peer-Mesh über die Webseite (index.php), ohne Sockets oder Ports.
 
-Ablauf
-------
-1. **Heartbeat** (``?action=heartbeat``, alle 30 s bzw. 10 s im Mesh-Fall):
-   jeder Client meldet ``proxy_ok`` / ``net_ok`` und seine Komponenten-
-   Status.  **Der Server wählt** daraus *zufällig* einen Ersatz-Proxy,
-   sobald der Proxy als down gilt – d. h. wenn der Collector keine
-   frischen Daten liefert **oder** die Mehrheit der Clients ``proxy_ok=
-   false`` meldet (Ausfall *oder HTTP 429*).  Die Wahl-Antwort kommt im
-   Heartbeat-Response (``role``/``ersatz``/``mesh_active``/``hb``), alle
-   Clients sehen dieselbe Wahrheit → sofort konvergent, auch über das
-   Internet.
-2. **Ketten-Failover**: fällt der gewählte Ersatz aus (Heartbeat > 45 s
-   weg) oder meldet selbst ``net_ok=false`` (429-Sturm auf den Direkt-
-   quellen), wählt der Server den **nächsten** Kandidaten; der Zurück-
-   getretene pausiert 120 s (Yield).  Erholt sich der Proxy, werden alle
-   wieder Client.
-3. **Web-Relay**: der Ersatz-Proxy schiebt seine selbst gefetchten
-   Traffic-Daten per ``?action=relay_push`` auf die Seite (BBox + AC-
-   Liste, ~alle 5 s).  Alle anderen Clients fragen in der Fetch-Kette
-   ``?action=relay_pull`` ab (BBox-/Radius-Filter serverseitig) und
-   verbrauchen damit **ein gemeinsames Kontingent** statt jedes für sich.
-4. **Status**: die öffentliche Statusseite ``?action=statuspage`` zeigt
-   aus denselben Daten, welcher Teil läuft und welcher down ist.
+Alles läuft als ausgehender HTTP-Aufruf über den Proxy, damit Router und
+Firewall in Ruhe bleiben.
 
-Die URL der Webseite steht in ``page.txt`` (erste Zeile, gitignoriert)
-bzw. ``colors.json`` → ``proxy.url`` / Umgebungsvariable ``LTU_PROXY_URL``.
-``LTU_MESH=off`` deaktiviert das Mesh komplett.
+Jeder Client meldet per Heartbeat (?action=heartbeat, alle 30 s, im Mesh
+10 s) seinen Zustand. Der Server wählt daraus einen Ersatz-Proxy, wenn der
+aktuelle down ist: erst zufällig, bei Ausfall des Ersatzes den nächsten
+Kandidaten. Der Ersatz schiebt seine Daten per ?action=relay_push hoch,
+alle anderen holen sie per ?action=relay_pull, so teilen sich die Clients
+ein Kontingent. Fällt der Proxy weg, pausiert der ehemalige Ersatz 120 s
+und alle werden wieder Client. ?action=statuspage zeigt, was gerade läuft.
+
+URL aus page.txt (erste Zeile), colors.json -> proxy.url oder LTU_PROXY_URL.
+LTU_MESH=off schaltet das Mesh ab.
 """
 
 import hashlib
@@ -46,7 +26,15 @@ import time
 import requests
 
 from app_logging import log_action, response_debug_payload
-from traffic_core import SOURCES, proxy_config
+from traffic_core import SOURCES, proxy_config, proxy_preferences
+
+
+def _relay_proxy_config():
+    """Use the shared endpoint for mesh traffic even if direct proxying is disabled."""
+    preferences = proxy_preferences()
+    if not preferences["enabled"]:
+        return preferences["url"], preferences["token"]
+    return proxy_config()
 
 HEARTBEAT_INTERVAL = 30.0    # s zwischen Heartbeats (Normalbetrieb)
 MESH_HB_INTERVAL = 10.0      # s zwischen Heartbeats, solange Mesh aktiv
@@ -65,17 +53,22 @@ def make_uid():
 
 
 def mesh_config():
-    """peer_net-Konfiguration aus colors.json + Umgebungsvariablen."""
+    """peer_net-Konfiguration aus App-Einstellungen, colors.json und Env."""
     cfg = {}
+    user_enabled = user_name = None
     try:
-        from traffic_core import COLOR_SCHEME
+        from traffic_core import COLOR_SCHEME, _runtime_setting
         cfg = COLOR_SCHEME.get("peer_net") or {}
+        user_enabled = _runtime_setting("peer_net_enabled")
+        user_name = _runtime_setting("peer_net_name")
     except Exception:
         pass
     env_off = (os.environ.get("LTU_MESH") or "").strip().lower() in ("off", "0", "false", "no")
-    enabled = bool(cfg.get("enabled", True)) and not env_off
+    enabled = bool(cfg.get("enabled", True)) if user_enabled is None else bool(user_enabled)
+    enabled = enabled and not env_off
     try:
-        name = (cfg.get("name") or "").strip() or socket.gethostname()
+        name = (user_name if user_name is not None else cfg.get("name")) or socket.gethostname()
+        name = str(name).strip() or socket.gethostname()
     except Exception:
         name = "client"
     return {"enabled": enabled, "name": name[:24]}
@@ -117,7 +110,22 @@ class PeerNet:
         self._running = False
         self._thread = None
 
-    # ---------------- Lifecycle ----------------
+    # Start und Stop
+    def reconfigure(self, config=None):
+        """Apply mesh preferences, stopping only when the relay is disabled."""
+        config = config or mesh_config()
+        was_running = self._running
+        next_config = dict(config)
+        next_enabled = bool(next_config.get("enabled"))
+        if was_running and not next_enabled:
+            self.stop()
+        self.config = next_config
+        self.enabled = next_enabled
+        self.name = str(self.config.get("name") or self.uid)[:24]
+        log_action("mesh.configuration_applied", enabled=self.enabled, name=self.name)
+        if not was_running and self.enabled:
+            self.start()
+
     def start(self):
         log_action("mesh.start_requested", enabled=self.enabled,
                    already_running=self._running)
@@ -146,7 +154,7 @@ class PeerNet:
         """Entfernt diesen Client sofort von der oeffentlichen Statusseite."""
         if not self.enabled:
             return False
-        url, _token = proxy_config()
+        url, _token = _relay_proxy_config()
         if not url:
             log_action("mesh.logout_skipped", reason="no_proxy_url")
             return False
@@ -190,7 +198,7 @@ class PeerNet:
                     print(f"[Mesh] Relay-Push-Fehler: {e}")
             self._sleep(WORK_TICK)
 
-    # ---------------- Heartbeat + Rolle vom Server ----------------
+    # Heartbeat und Rolle vom Server
     def heartbeat_payload(self):
         with self._lock:
             role = self._role
@@ -206,7 +214,7 @@ class PeerNet:
 
     def send_heartbeat(self, poster=None):
         """Heartbeat POSTen; die Antwort des Servers setzt Rolle/Mesh-Zustand."""
-        url, _token = proxy_config()
+        url, _token = _relay_proxy_config()
         if not url:
             log_action("mesh.heartbeat_skipped", reason="no_proxy_url")
             return None
@@ -308,7 +316,7 @@ class PeerNet:
         with self._lock:
             return (self._ersatz or {}).get("name")
 
-    # ---------------- Ersatz-Proxy: Relay-Push ----------------
+    # Als Ersatz-Proxy: Daten hochschieben
     def relay_offer(self, lat, lon, dist_km, bounds, ac):
         """traffic_core bietet frisch gefetchte Daten an; nur der gewählte
         Ersatz-Proxy legt sie für den nächsten Push bereit."""
@@ -342,7 +350,7 @@ class PeerNet:
                 self._pending = None             # zu alt → verwerfen
                 return False
             self._pending = None
-        url, _token = proxy_config()
+        url, _token = _relay_proxy_config()
         if not url:
             log_action("mesh.relay_push_skipped", reason="no_proxy_url")
             return False
@@ -395,7 +403,7 @@ class PeerNet:
                        aircraft_count=len(pending["ac"]))
             return False
 
-    # ---------------- Client: Relay-Pull ----------------
+    # Als Client: Daten vom Relay holen
     def client_fetch(self, lat, lon, dist, bounds=None):
         """Traffic aus dem Web-Relay holen.  None = kein frisches Relay
         (dann zieht die Direktkette).  Der Ersatz-Proxy selbst holt
@@ -405,7 +413,7 @@ class PeerNet:
         with self._lock:
             if self._role == "ersatz":
                 return None
-        url, _token = proxy_config()
+        url, _token = _relay_proxy_config()
         if not url:
             return None
         query = (f"{url}?action=relay_pull&lat={lat:.5f}&lon={lon:.5f}"

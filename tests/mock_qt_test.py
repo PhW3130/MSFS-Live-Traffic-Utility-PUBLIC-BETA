@@ -25,9 +25,7 @@ import traffic_core as _tc       # noqa: E402  (UI-frei, vor den PySide6-Fakes s
 _tc._page_txt_url = lambda: ""   # lokales page.txt darf Test-URLs nicht ueberschreiben
 
 
-# =========================================================
 # Mini-Signal-Implementierung
-# =========================================================
 class BoundSignal:
     def __init__(self):
         self.slots = []
@@ -64,9 +62,7 @@ class QObject:
         self.parent = parent
 
 
-# =========================================================
 # Fake-Widgets
-# =========================================================
 class Widget:
     def __init__(self, *a, **kw):
         self.enabled = True
@@ -127,6 +123,10 @@ class Widget:
     def setMaximumWidth(self, w):
         pass
 
+    def resize(self, *a):
+        if len(a) >= 2:
+            self._width, self._height = a[0], a[1]
+
 
 class QLabel(Widget):
     def __init__(self, text="", parent=None, **kw):
@@ -154,12 +154,18 @@ class QLabel(Widget):
 
 
 class QLineEdit(Widget):
-    def __init__(self, text="", **kw):
+    class EchoMode:
+        Normal = 0
+        Password = 1
+
+    def __init__(self, text="", parent=None, **kw):
         super().__init__()
+        self.parent = parent
         self._text = text
         self.returnPressed = BoundSignal()
         self.textChanged = BoundSignal()
         self.placeholder = ""
+        self.echo_mode = self.EchoMode.Normal
 
     def text(self):
         return self._text
@@ -172,10 +178,14 @@ class QLineEdit(Widget):
     def setPlaceholderText(self, t):
         self.placeholder = t
 
+    def setEchoMode(self, mode):
+        self.echo_mode = mode
+
 
 class QPushButton(Widget):
-    def __init__(self, text="", **kw):
+    def __init__(self, text="", parent=None, **kw):
         super().__init__()
+        self.parent = parent
         self._text = text
         self.clicked = BoundSignal()
 
@@ -184,8 +194,9 @@ class QPushButton(Widget):
 
 
 class QCheckBox(Widget):
-    def __init__(self, text="", **kw):
+    def __init__(self, text="", parent=None, **kw):
         super().__init__()
+        self.parent = parent
         self._text = text
         self._checked = False
         self.toggled = BoundSignal()
@@ -201,8 +212,9 @@ class QCheckBox(Widget):
 
 
 class QComboBox(Widget):
-    def __init__(self, **kw):
+    def __init__(self, parent=None, **kw):
         super().__init__()
+        self.parent = parent
         self.items = []
         self._current = ""
         self.currentTextChanged = BoundSignal()
@@ -221,8 +233,9 @@ class QComboBox(Widget):
 
 
 class QSpinBox(Widget):
-    def __init__(self, **kw):
+    def __init__(self, parent=None, **kw):
         super().__init__()
+        self.parent = parent
         self._value = 0
         self.valueChanged = BoundSignal()
 
@@ -235,12 +248,84 @@ class QSpinBox(Widget):
     def setSpecialValueText(self, s):
         pass
 
+    def setSuffix(self, suffix):
+        self.suffix = suffix
+
     def value(self):
         return self._value
 
     def setValue(self, v):
         self._value = v
         self.valueChanged.emit(v)
+
+
+class QDoubleSpinBox(QSpinBox):
+    def setDecimals(self, decimals):
+        self.decimals = decimals
+
+    def setSingleStep(self, step):
+        self.step = step
+
+
+class QFormLayout:
+    def __init__(self, *a, **kw):
+        self.items = []
+
+    def addRow(self, *items):
+        self.items.append(items)
+
+
+class QTabWidget(Widget):
+    def __init__(self, parent=None, **kw):
+        super().__init__()
+        self.parent = parent
+        self.tabs = []
+
+    def addTab(self, page, title):
+        self.tabs.append((page, title))
+
+
+class QDialog(Widget):
+    class DialogCode:
+        Rejected = 0
+        Accepted = 1
+
+    def __init__(self, parent=None, **kw):
+        super().__init__(parent)
+        self.parent = parent
+        self._accepted = False
+        self._title = ""
+
+    def setWindowTitle(self, title):
+        self._title = title
+
+    def accept(self):
+        self._accepted = True
+
+    def reject(self):
+        self._accepted = False
+
+    def exec(self):
+        return self.DialogCode.Accepted if self._accepted else self.DialogCode.Rejected
+
+
+class QDialogButtonBox(Widget):
+    class StandardButton:
+        Ok = 1
+        Cancel = 2
+
+    def __init__(self, buttons=0, parent=None, **kw):
+        super().__init__()
+        self.buttons = buttons
+        self.parent = parent
+        self.accepted = BoundSignal()
+        self.rejected = BoundSignal()
+
+
+class QColorDialog:
+    @staticmethod
+    def getColor(initial, parent=None):
+        return initial
 
 
 class QTableWidgetItem:
@@ -505,6 +590,10 @@ class QFileDialog:
     def getExistingDirectory(*a, **kw):
         return QFileDialog.directory_result
 
+    @staticmethod
+    def getOpenFileName(*a, **kw):
+        return QFileDialog.result
+
 
 class QInputDialog:
     result = ("", False)
@@ -513,9 +602,16 @@ class QInputDialog:
     def getItem(*a, **kw):
         return QInputDialog.result
 
+    @staticmethod
+    def getText(*a, **kw):
+        return QInputDialog.result
+
 
 class QMessageBox:
     messages = []
+    Yes = 1
+    No = 0
+    question_result = No
 
     @staticmethod
     def information(parent, title, text):
@@ -524,6 +620,11 @@ class QMessageBox:
     @staticmethod
     def warning(parent, title, text):
         QMessageBox.messages.append(("warning", title, text))
+
+    @staticmethod
+    def question(parent, title, text, *a, **kw):
+        QMessageBox.messages.append(("question", title, text))
+        return QMessageBox.question_result
 
 
 class QSettings:
@@ -560,7 +661,14 @@ class QKeySequence:
 
 class QColor:
     def __init__(self, name=""):
-        self.name = name
+        self._name = str(name)
+
+    def name(self):
+        return self._name.lower()
+
+    def isValid(self):
+        return (len(self._name) == 7 and self._name.startswith("#")
+                and all(char in "0123456789abcdefABCDEF" for char in self._name[1:]))
 
 
 class QPen:
@@ -666,6 +774,27 @@ class QWebChannel(QObject):
         self.objects[name] = obj
 
 
+class QTimer:
+    def __init__(self, parent=None):
+        self.parent = parent
+        self.timeout = BoundSignal()
+        self.interval = 0
+        self.active = False
+
+    @staticmethod
+    def singleShot(milliseconds, callback):
+        callback()
+
+    def setInterval(self, milliseconds):
+        self.interval = milliseconds
+
+    def start(self):
+        self.active = True
+
+    def stop(self):
+        self.active = False
+
+
 class QHeaderView:
     Stretch = 1
 
@@ -684,7 +813,7 @@ def install_fake_pyside():
     core.Signal = Signal
     core.Slot = Slot
     core.QSettings = QSettings
-    core.QTimer = types.SimpleNamespace(singleShot=lambda ms, fn: fn())
+    core.QTimer = QTimer
 
     gui = types.ModuleType("PySide6.QtGui")
     gui.QKeySequence = QKeySequence
@@ -699,7 +828,13 @@ def install_fake_pyside():
     widgets.QWidget = QWidget
     widgets.QVBoxLayout = QVBoxLayout
     widgets.QHBoxLayout = QHBoxLayout
+    widgets.QFormLayout = QFormLayout
     widgets.QStackedLayout = QStackedLayout
+    widgets.QTabWidget = QTabWidget
+    widgets.QDialog = QDialog
+    widgets.QDialogButtonBox = QDialogButtonBox
+    widgets.QDoubleSpinBox = QDoubleSpinBox
+    widgets.QColorDialog = QColorDialog
     widgets.QLabel = QLabel
     widgets.QLineEdit = QLineEdit
     widgets.QPushButton = QPushButton
@@ -741,9 +876,7 @@ def install_fake_pyside():
     sys.modules["PySide6.QtWebChannel"] = wc
 
 
-# =========================================================
 # Test
-# =========================================================
 def make_traffic(t0):
     dt = t0
     return [
@@ -805,6 +938,7 @@ def main():
     from scripts import verify_map_bundle
     import traffic_core as tc
     from startup_splash import FlightPathWidget
+    from settings_dialog import SettingsDialog
 
     logged_actions = []
     appmod.log_action = lambda action, **details: logged_actions.append(action)
@@ -936,9 +1070,11 @@ def main():
         resolved = appmod.resolve_gui_web_dir(app_data, executable)
         verified, _ = verify_map_bundle.find_map_assets(os.path.join(bundle_root, "bundle"))
         os.remove(os.path.join(complete_assets, "map.js"))
+        partial_resolved = appmod.resolve_gui_web_dir(app_data, executable)
         rejected, checks = verify_map_bundle.find_map_assets(os.path.join(bundle_root, "bundle"))
-    check(resolved == complete_assets and str(verified) == complete_assets,
-          "Map-Assets werden auch im PyInstaller-_internal-Layout vollstaendig gefunden")
+    check(resolved == complete_assets and str(verified) == complete_assets
+          and partial_resolved == complete_assets,
+          "Map-Assets wählen auch bei mehreren Ordnern den vollständigsten _internal-Bundle-Pfad")
     check(rejected is None and any("map.js" in missing for _, missing in checks),
           "Build-Pruefung erkennt ein fehlendes map.js im fertigen Paket")
     win._on_map_runtime_diagnostics(None)
@@ -1013,6 +1149,104 @@ def main():
     check(not any("google.com" in v[0] for v in appmod.TILE_SERVERS.values()),
           "Keine undokumentierten Google-Tile-Endpunkte im Kartenmenue")
     check(captured[-1].get("icon_size", 0) > 0, "Icon-Größe in Settings")
+    with open(os.path.join(REPO, "gui_web", "map.js"), encoding="utf-8") as map_js_file:
+        map_js_for_color = map_js_file.read()
+    check(captured[-1].get("emergency_color") == appmod.THEME.get("emergency_color")
+          and "--emergency-color" in map_js_for_color,
+          "Notfallfarbe wird an die Leaflet-Karte übergeben")
+
+    print("== Einstellungsdialog ==")
+    default_style = appmod.TILE_SERVERS["OpenStreetMap"]
+    dialog = SettingsDialog({
+        "planetrack_api_key": "local-test-key",
+        "planetrack_radius_nm": 40,
+        "proxy_enabled": True,
+        "proxy_url": "https://proxy.example/traffic",
+        "proxy_token": "proxy-token",
+        "peer_net_enabled": True,
+        "peer_net_name": "test-client",
+        "map_style": "OpenStreetMap",
+        "tile_url": default_style[0],
+        "tile_max_zoom": default_style[1],
+        "tile_attribution": default_style[2],
+        "center_lat": 50.0,
+        "center_lon": 8.0,
+        "zoom": 7,
+        "theme": {key: appmod.THEME[key] for key in (
+            "main_bg", "panel_bg", "text_color", "entry_bg", "entry_fg", "btn_bg",
+            "btn_fg", "btn_disabled_bg", "label_color", "emergency_color", "accent_color",
+        )},
+        "gradient": tc.ALT_GRADIENT,
+        "icon_size": 28,
+        "selected_icon_size": 34,
+        "filters": {"show_all": True, "follow": True, "labels": True, "route": True,
+                    "hide_ground": False, "trails": False, "tcas": False, "alerts": True},
+    }, appmod.TILE_SERVERS, language="de")
+    dialog_values = dialog.values()
+    check(dialog._title == "Einstellungen"
+          and "traffic_provider" not in dialog_values
+          and dialog_values["planetrack_api_key"] == "local-test-key"
+          and "traffic_provider" not in dialog._widgets,
+          "Dialog bietet keine separat bevorzugte Quelle; der lokale Fallback-Key bleibt verfügbar")
+    check(dialog._widgets["planetrack_api_key"].echo_mode == QLineEdit.EchoMode.Password,
+          "PlaneTrack-API-Key wird im Eingabefeld verborgen")
+    english_dialog = SettingsDialog({}, appmod.TILE_SERVERS, language="en")
+    check(english_dialog._title == "Settings"
+          and english_dialog.tabs.tabs[0][1] == "Data & network"
+          and english_dialog.standard_button.text() == "Load defaults",
+          "Einstellungsdialog verwendet auch die englischen Texte")
+    english_dialog.map_style.setCurrentText(appmod.TEXT["map_custom_style"]["en"])
+    english_dialog._widgets["tile_url"].setText("https://tiles.example/{z}/{x}/{y}.png")
+    english_dialog._widgets["tile_attribution"].setText("Test map data")
+    english_dialog._accept_if_valid()
+    check(english_dialog._accepted
+          and english_dialog.values()["map_style"] == appmod.TEXT["map_custom_style"]["en"],
+          "Englische benutzerdefinierte Kartenquelle verwendet den App-Kartenstil")
+
+    standard_values = win._settings_dialog_values()["standard_values"]
+    custom_profile_values = dialog.values()
+    custom_profile_values.update({
+        "standard_values": standard_values,
+        "planetrack_api_key": "keep-this-key",
+        "proxy_enabled": False,
+        "proxy_url": "https://proxy.example/keep",
+        "proxy_token": "keep-this-token",
+        "peer_net_name": "PW-Laptop",
+        "map_style": "Topo (OpenTopoMap)",
+        "center_lat": 51.665,
+        "center_lon": 13.118,
+        "zoom": 6,
+        "community_directory": "C:/MSFS/Community",
+        "simconnect_dll": "C:/SimConnect.dll",
+    })
+    standard_dialog = SettingsDialog(custom_profile_values, appmod.TILE_SERVERS,
+                                     language="de")
+    check(standard_dialog.standard_button.isEnabled()
+          and standard_dialog.profile_status.text() == "Profil: Benutzerdefiniert",
+          "Benutzerdefinierte Werte werden als eigenes Profil erkannt")
+    check("Standard: OpenStreetMap" in standard_dialog._field_label(
+              "Kartenstil", "map_style", "Topo (OpenTopoMap)"),
+          "Abweichender Kartenstil zeigt den bisherigen Standardwert")
+    standard_dialog.standard_button.clicked.emit()
+    standardized = standard_dialog.values()
+    check(standard_dialog.profile_status.text() == "Profil: Standard"
+          and standardized["map_style"] == standard_values["map_style"]
+          and standardized["center_lat"] == 50.033
+          and standardized["zoom"] == 7
+          and standardized["filters"]["trails"] is False,
+          "Schaltfläche lädt das frühere Standardprofil")
+    check(standardized["planetrack_api_key"] == "keep-this-key"
+          and standardized["proxy_token"] == "keep-this-token"
+          and standardized["community_directory"] == "C:/MSFS/Community"
+          and standardized["simconnect_dll"] == "C:/SimConnect.dll",
+          "Standardprofil bewahrt API-/Proxy-Zugangsdaten und lokale Simulatorpfade")
+
+    dialog.map_style.setCurrentText(appmod.TEXT["map_custom_style"][appmod.LANG])
+    dialog._widgets["tile_url"].setText("https://tiles.example/{z}/{x}/{y}.png")
+    dialog._widgets["tile_attribution"].setText("Test map data")
+    dialog._accept_if_valid()
+    check(dialog._accepted and dialog.values()["map_style"] == appmod.TEXT["map_custom_style"][appmod.LANG],
+          "Benutzerdefinierter Kartenstil wird mit Tile-URL und Attribution validiert")
 
     print("== Start / Tabelle ==")
     win.chk_all.setChecked(True)
@@ -1053,6 +1287,40 @@ def main():
           "Tabellen-Neuaufbau blockiert Signale vollständig und stellt sie wieder her")
     check(wait_for(lambda: "DLH123" in win.info.html), "Info-Panel zeigt Auswahl")
     check(wait_for(lambda: "LEPA" in win.info.html), "Info-Panel zeigt Route")
+
+    print("== MSFS-Steuerung und Admin-Regeln ==")
+    QInputDialog.result = ("3c0001", True)
+    check(win.ignore_selected_aircraft()
+          and "3C0001" in win._local_ignored_hexes
+          and "3C0001" in win.runner.ignored_aircraft_hexes(),
+          "Lokale ICAO-Hex-Ausnahme wird gespeichert und an den MSFS-Runner gegeben")
+    QInputDialog.result = ("abc123", True)
+    win.ignore_selected_aircraft()
+    QInputDialog.result = ("ABC123", True)
+    check(win.remove_local_aircraft_ignore()
+          and "ABC123" not in win._local_ignored_hexes
+          and "3C0001" in win._local_ignored_hexes,
+          "Lokale Ausnahme kann gezielt entfernt werden")
+    QInputDialog.result = ("", False)
+    now_control = int(time.time())
+    win._apply_admin_controls({
+        "revision": 7, "ignored_hex": ["abcdef"],
+        "clear_generation": 0, "clear_issued_at": 0,
+        "server_now": now_control,
+    })
+    check("ABCDEF" in win._global_ignored_hexes
+          and "ABCDEF" in win.runner.ignored_aircraft_hexes()
+          and "3C0001" in win.runner.ignored_aircraft_hexes(),
+          "Globale Admin-Ausnahmen werden mit lokalen Regeln kombiniert")
+    win._apply_admin_controls({
+        "revision": 8, "ignored_hex": ["abcdef"],
+        "clear_generation": 1, "clear_issued_at": now_control,
+        "server_now": now_control,
+    })
+    check(win._last_clear_generation == 1
+          and win.runner._clear_restart_requested.is_set()
+          and win.engine.running and win.chk_all.isChecked(),
+          "Frischer globaler Clear/Restart erreicht die Desktop-App")
 
     print("== Robustheit bei unvollständigen ADS-B-Werten ==")
     detail = win.engine.info_lines("DLH123")
@@ -1182,6 +1450,22 @@ def main():
     time.sleep(0.3)
     check(QApplication.beep_count == n_beeps, "Kein Dauer-Alarm für denselben Notfall")
 
+    print("== Spawn-Zentrum-Warnung (Toast + Ton) ==")
+    before = QApplication.beep_count
+    win.runner.on_spawn_center_stalled({
+        "stationary_sec": appmod.msfs_ai.SPAWN_CENTER_STALL_SEC,
+        "latitude": 50.0,
+        "longitude": 8.0,
+    })
+    check(QApplication.beep_count == before + 1,
+          "Ton bei seit zehn Minuten stehendem MSFS-Spawn-Zentrum")
+    toast = win._toast_last.text() if win._toast_last is not None else ""
+    check("10" in toast
+          and appmod.TEXT["clear_restart"][appmod.LANG] in toast,
+          "Toast empfiehlt den Traffic-Neustart über die vorhandene Schaltfläche")
+    check("ui.spawn_center_stall_alert" in logged_actions,
+          "Spawn-Zentrum-Warnung wird im Anwendungslog erfasst")
+
     print("== CSV-Export (Engine gestoppt, kein Status-Race) ==")
     win.stop_tracking()
     out = os.path.join(tempfile.mkdtemp(), "export.csv")
@@ -1298,6 +1582,21 @@ def main():
     win.chk_trails.setChecked(True)
     win.engine.options["center"] = [51.5, 13.5]
     win.engine.options["zoom"] = 9
+    apply_dialog = SettingsDialog(win._settings_dialog_values(), appmod.TILE_SERVERS,
+                                  language=appmod.LANG)
+    apply_values = apply_dialog.values()
+    apply_values.update({
+        "planetrack_api_key": "local-pref-key",
+        "planetrack_radius_nm": 37,
+        "proxy_enabled": False,
+        "peer_net_enabled": False,
+        "ai_injection_enabled": False,
+    })
+    apply_values["theme"]["emergency_color"] = "#ff7133"
+    applied = win._apply_user_settings(apply_values)
+    check(applied and "traffic/provider" not in QSettings.store
+          and QSettings.store.get("traffic/planetrack_api_key") == "local-pref-key",
+          "Einstellungsdialog speichert nur den lokalen Direkt-Fallback-Key, keine Anbieterwahl")
 
     class _Ev:
         def accept(self):
@@ -1307,13 +1606,27 @@ def main():
     check(QSettings.store.get("map_style") == "Dunkel (Carto)", "Kartenstil gespeichert")
     check(QSettings.store.get("center") == [51.5, 13.5], "Zentrum gespeichert")
     check(QSettings.store.get("trails") is True, "Trails-Option gespeichert")
-
     win2 = appmod.MainWindow()
     check(win2.combo_style.currentText() == "Dunkel (Carto)", "Kartenstil wiederhergestellt")
+    check("3C0001" in win2._local_ignored_hexes
+          and "3C0001" in win2.runner.ignored_aircraft_hexes(),
+          "Lokale Flugzeug-Ausnahme bleibt über einen App-Neustart gespeichert")
     check(win2.engine.options["center"] == [51.5, 13.5], "Zentrum wiederhergestellt")
     check(win2.engine.options["zoom"] == 9, "Zoom wiederhergestellt")
     check(win2.chk_trails.isChecked(), "Trails-Checkbox wiederhergestellt")
+    check(appmod.THEME.get("emergency_color") == "#ff7133"
+          and appmod.QCOLOR_EMERG.name() == "#ff7133",
+          "Notfallfarbe aus QSettings wird beim Start wiederhergestellt")
+    restored_source = appmod.traffic_core.traffic_source_config()
+    check(restored_source["provider"] == "auto"
+          and restored_source["planetrack_api_key"] == "local-pref-key"
+          and restored_source["planetrack_radius_nm"] == 37,
+          "Automatische Quellenkette sowie lokaler Fallback-Key und Radius werden geladen")
+    check(not appmod.traffic_core.proxy_settings()[0]
+          and win2._ai_injection_preference is False,
+          "Proxy- und MSFS-AI-Präferenzen werden wiederhergestellt")
     win2._msfs_probe_stop.set()
+    win2._admin_controls_stop.set()
     win2.engine.stop()
     win2.runner.stop()
     appmod.traffic_core.fetch_global_traffic = original_global_fetcher

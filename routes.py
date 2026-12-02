@@ -1,6 +1,9 @@
 """Flight route lookup (adsbdb) and airport proximity helpers."""
 
+import math
+import os
 import time
+
 import requests
 
 from app_logging import ErrorStateTracker, log_action, response_debug_payload
@@ -10,11 +13,10 @@ ROUTE_API = "https://api.adsbdb.com/v0/callsign/{callsign}"
 ROUTE_CACHE_TTL_SEC = 900
 _ROUTE_ERRORS = ErrorStateTracker()
 
-AIRPORT_RADIUS_KM = float(__import__("os").environ.get("MSFS_AIRPORT_RADIUS_KM", "8"))
+AIRPORT_RADIUS_KM = float(os.environ.get("MSFS_AIRPORT_RADIUS_KM", "8"))
 
 
 def haversine_km(lat1, lon1, lat2, lon2):
-    import math
     r = 6371.0
     p1, p2 = math.radians(lat1), math.radians(lat2)
     dlat = math.radians(lat2 - lat1)
@@ -108,15 +110,49 @@ def _fetch_route(callsign):
         return None
 
 
+def _explicit_ground_flag(info):
+    """Return a provider's explicit ground flag, or None when unavailable."""
+    if not isinstance(info, dict) or info.get("on_ground") is None:
+        return None
+    value = info.get("on_ground")
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "on", "ground"}:
+        return True
+    if text in {"0", "false", "no", "off", "airborne", "air"}:
+        return False
+    return None
+
+
+def is_explicitly_on_ground(info):
+    """True only for an explicit ADS-B/OpenSky ground flag."""
+    ground_flag = _explicit_ground_flag(info)
+    if ground_flag is not None:
+        return ground_flag
+    altitude = info.get("alt_baro") if isinstance(info, dict) else None
+    return isinstance(altitude, str) and altitude.strip().lower() == "ground"
+
+
 def is_on_ground(info, alt_threshold=1500, gs_threshold=40):
-    gs = float(info.get("gs") or 0)
-    alt = info.get("alt_geom") or info.get("alt_baro")
-    if alt == "ground":
+    """On ground: explicit flag first, then the altitude/speed fallback."""
+    ground_flag = _explicit_ground_flag(info)
+    if ground_flag is not None:
+        return ground_flag
+    alt_baro = info.get("alt_baro") if isinstance(info, dict) else None
+    if isinstance(alt_baro, str) and alt_baro.strip().lower() == "ground":
         return True
     try:
+        gs = float(info.get("gs") or 0)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        gs = 0.0
+    alt = info.get("alt_geom") or info.get("alt_baro")
+    try:
         alt_f = float(alt or 0)
-    except (TypeError, ValueError):
-        alt_f = 0
+    except (TypeError, ValueError, OverflowError):
+        alt_f = 0.0
     return gs < gs_threshold and alt_f < alt_threshold
 
 
@@ -127,9 +163,7 @@ def airport_near(lat, lon, apt_lat, apt_lon, radius_km=AIRPORT_RADIUS_KM):
 
 
 def classify_airport_relation(info, route, player_lat, player_lon, player_airport_icao):
-    """
-    Returns: 'departing', 'arriving', 'away', or 'unknown'.
-    """
+    """'departing', 'arriving', 'away' or 'unknown'."""
     if not route or player_lat is None or player_lon is None:
         return "unknown"
 

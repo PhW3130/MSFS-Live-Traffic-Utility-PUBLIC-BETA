@@ -1,13 +1,8 @@
-"""
-traffic_core.py
-===============
-Framework-unabhängiger Kern der Live-Traffic-Anwendung.
+"""Kern der App: ADS-B pollen, filtern, auswählen, Trails und Routen.
 
-Enthält Theme-/Sprachladung, Hilfsfunktionen und die ``TrafficEngine``:
-einen Background-Thread, der ADS-B-Daten pollt, filtert, auswählt,
-Trails und Routen verwaltet und pro Tick einen JSON-fähigen State-Dict
-erzeugt.  Die UI-Schicht (Qt in ``main.py``) konsumiert diesen State nur –
-dadurch ist die gesamte Logik ohne GUI-Framework testbar.
+Die TrafficEngine läuft in einem eigenen Thread und gibt pro Tick einen
+JSON-fähigen State-Dict raus. main.py zeigt den nur an, deshalb lässt sich
+die Logik ohne Qt testen.
 """
 
 import json
@@ -35,9 +30,7 @@ else:
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
-# =========================
-# THEME / SPRACHE
-# =========================
+# Theme und Sprache
 
 def load_color_scheme():
     default_scheme = {
@@ -75,6 +68,57 @@ def load_color_scheme():
 
 COLOR_SCHEME = load_color_scheme()
 
+_RUNTIME_CONFIG_LOCK = threading.RLock()
+_RUNTIME_CONFIG = {}
+_RUNTIME_CONFIG_KEYS = {
+    "planetrack_api_key", "planetrack_radius_nm",
+    "proxy_enabled", "proxy_url", "proxy_token",
+    "peer_net_enabled", "peer_net_name",
+}
+
+
+def configure_runtime_settings(**settings):
+    """Apply user preferences that affect network providers without restarting."""
+    global _PLANETRACK_BLOCKED_UNTIL
+    unknown = set(settings) - _RUNTIME_CONFIG_KEYS
+    if unknown:
+        raise ValueError(f"unknown runtime setting(s): {', '.join(sorted(unknown))}")
+    with _RUNTIME_CONFIG_LOCK:
+        key_changed = ("planetrack_api_key" in settings
+                       and settings["planetrack_api_key"]
+                       != _RUNTIME_CONFIG.get("planetrack_api_key"))
+        _RUNTIME_CONFIG.update(settings)
+    if key_changed and "_PLANETRACK_BLOCK_LOCK" in globals():
+        with _PLANETRACK_BLOCK_LOCK:
+            _PLANETRACK_BLOCKED_UNTIL = 0.0
+
+
+def _runtime_setting(key, default=None):
+    with _RUNTIME_CONFIG_LOCK:
+        return _RUNTIME_CONFIG.get(key, default)
+
+
+def traffic_source_config():
+    """Return local direct-fallback credentials without a selectable provider."""
+    legacy = COLOR_SCHEME.get("traffic_source") or {}
+    provider = "auto"
+    env_api_key = os.environ.get("PLANETRACK_API_KEY")
+    runtime_api_key = _runtime_setting("planetrack_api_key")
+    api_key = (env_api_key if env_api_key is not None else
+               runtime_api_key if runtime_api_key is not None else
+               legacy.get("planetrack_api_key") or "")
+    try:
+        radius_nm = int(float(_runtime_setting(
+            "planetrack_radius_nm", legacy.get("planetrack_radius_nm", 40)
+        )))
+    except (TypeError, ValueError, OverflowError):
+        radius_nm = 40
+    return {
+        "provider": provider,
+        "planetrack_api_key": str(api_key).strip(),
+        "planetrack_radius_nm": max(1, min(250, radius_nm)),
+    }
+
 
 def detect_language():
     try:
@@ -94,12 +138,11 @@ def detect_language():
 LANG = detect_language()
 
 
-# =========================
-# TEXT / KONSTANTEN
-# =========================
+# Texte und Konstanten
 
 TEXT = {
     "title": {"de": "MSFS Live Traffic Utility", "en": "MSFS Live Traffic Utility"},
+    "settings": {"de": "Einstellungen", "en": "Settings"},
     "startup_brand": {"de": "LIVE TRAFFIC", "en": "LIVE TRAFFIC"},
     "startup_tagline": {"de": "Echtzeit-Verkehr · Microsoft Flight Simulator",
                          "en": "Real-time traffic · Microsoft Flight Simulator"},
@@ -149,6 +192,40 @@ TEXT = {
     "hide_ground": {"de": "Bodenverkehr ausblenden", "en": "Hide ground traffic"},
     "min_alt": {"de": "Min. Höhe (ft):", "en": "Min. altitude (ft):"},
     "clear_trail": {"de": "Trail leeren", "en": "Clear trail"},
+    "clear_restart": {"de": "Alles löschen & neustarten", "en": "Clear all & restart"},
+    "clear_restart_title": {"de": "Live Traffic zurücksetzen", "en": "Reset live traffic"},
+    "clear_restart_confirm": {
+        "de": "Alle von dieser App injizierten MSFS-KI-Flugzeuge entfernen, die lokale Traffic-Anzeige leeren und den Live-Betrieb neu starten?",
+        "en": "Remove all MSFS AI aircraft injected by this app, clear the local traffic display, and restart live operation?",
+    },
+    "clear_restart_cancelled": {"de": "Zurücksetzen abgebrochen.", "en": "Reset cancelled."},
+    "clear_restart_done": {"de": "Traffic und MSFS-KI wurden zurückgesetzt und neu gestartet.",
+                            "en": "Traffic and MSFS AI were cleared and restarted."},
+    "spawn_center_stalled": {
+        "de": "MSFS-Spawn-Zentrum seit {minutes} Min. unverändert. Falls das unerwartet ist: Traffic über „{restart_button}“ neu starten.",
+        "en": "MSFS spawn center unchanged for {minutes} min. If this is unexpected, restart traffic with “{restart_button}”.",
+    },
+    "ignore_aircraft": {"de": "Flieger auslassen", "en": "Skip aircraft"},
+    "remove_aircraft_ignore": {"de": "Ausnahme entfernen", "en": "Remove exception"},
+    "ignore_aircraft_title": {"de": "MSFS-Flugzeug auslassen", "en": "Skip MSFS aircraft"},
+    "ignore_aircraft_prompt": {"de": "ICAO-Hex-Kennung des Flugzeugs:", "en": "Aircraft ICAO hex:"},
+    "ignore_aircraft_invalid": {"de": "Bitte eine gültige ICAO-Hex-Kennung (1–16 Zeichen, 0–9/A–F) eingeben.",
+                                "en": "Enter a valid ICAO hex (1–16 characters, 0–9/A–F)."},
+    "ignore_aircraft_added": {"de": "Flugzeug wird lokal dauerhaft von der MSFS-Injektion ausgeschlossen:",
+                               "en": "Aircraft permanently excluded from MSFS injection on this PC:"},
+    "ignore_aircraft_exists": {"de": "Diese lokale Ausnahme ist bereits gespeichert:",
+                                "en": "This local exception is already saved:"},
+    "ignore_aircraft_none": {"de": "Es sind keine lokalen Flugzeug-Ausnahmen gespeichert.",
+                              "en": "No local aircraft exceptions are saved."},
+    "ignore_aircraft_remove_prompt": {"de": "Welche lokale Ausnahme soll entfernt werden?",
+                                       "en": "Which local exception should be removed?"},
+    "ignore_aircraft_removed": {"de": "Lokale Ausnahme entfernt:", "en": "Local exception removed:"},
+    "ignore_aircraft_global_still_active": {
+        "de": "Lokale Ausnahme entfernt; der globale Admin-Ausschluss gilt weiterhin:",
+        "en": "Local exception removed; the global admin exclusion is still active:",
+    },
+    "admin_controls_count": {"de": "Globale Admin-Ausnahmen: {count}",
+                              "en": "Global admin exclusions: {count}"},
     "map_style": {"de": "Kartenstil:", "en": "Map style:"},
     "map_custom_style": {"de": "Benutzerdefiniert", "en": "Custom"},
     "msfs_ai": {"de": "MSFS AI-Traffic", "en": "MSFS AI traffic"},
@@ -347,6 +424,43 @@ def numeric_alt(info):
         return 0.0
 
 
+def _dead_reckoned_position(info, elapsed_seconds):
+    """Project a recent airborne ADS-B position along its last speed and track."""
+    try:
+        lat = float(info.get("lat"))
+        lon = float(info.get("lon"))
+        speed_kt = float(info.get("gs"))
+        track_deg = float(info.get("track"))
+        elapsed = float(elapsed_seconds)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
+
+    if (not all(math.isfinite(value) for value in
+                (lat, lon, speed_kt, track_deg, elapsed))
+            or not -90.0 <= lat <= 90.0
+            or not -180.0 <= lon <= 180.0
+            or not 0.0 <= speed_kt <= 1200.0
+            or elapsed < 0.0):
+        return None
+    if elapsed == 0.0 or speed_kt == 0.0:
+        return lat, lon
+
+    distance_km = speed_kt * 1.852 * elapsed / 3600.0
+    angular_distance = distance_km / 6371.0088
+    bearing = math.radians(track_deg % 360.0)
+    lat1 = math.radians(lat)
+    lon1 = math.radians(lon)
+    sin_lat2 = (math.sin(lat1) * math.cos(angular_distance)
+                + math.cos(lat1) * math.sin(angular_distance) * math.cos(bearing))
+    lat2 = math.asin(max(-1.0, min(1.0, sin_lat2)))
+    lon2 = lon1 + math.atan2(
+        math.sin(bearing) * math.sin(angular_distance) * math.cos(lat1),
+        math.cos(angular_distance) - math.sin(lat1) * math.sin(lat2),
+    )
+    lon2_deg = (math.degrees(lon2) + 540.0) % 360.0 - 180.0
+    return math.degrees(lat2), lon2_deg
+
+
 def fmt_alt(info):
     alt = info.get("alt_baro")
     if alt is None:
@@ -359,9 +473,7 @@ def fmt_alt(info):
         return str(alt)
 
 
-# =========================
-# FARBEN (Höhen-Gradient)
-# =========================
+# Farben nach Höhe
 
 DEFAULT_GRADIENT = {"low": (0, 140, 255), "mid": (255, 215, 0), "high": (255, 40, 40)}
 MAX_ALT_FT = 45000.0
@@ -446,9 +558,7 @@ def great_circle_path(lat1, lon1, lat2, lon2, samples=48):
     return pts
 
 
-# =========================
 # ADS-B
-# =========================
 
 def _adsb_dst_km(dst_nm):
     """Convert readsb-compatible ADS-B ``dst`` (nautical miles) to km."""
@@ -467,6 +577,20 @@ def parse_adsb(ac: dict):
     flight = str(ac.get("flight") or "").strip().upper()
     hex_code = str(ac.get("hex") or "").strip().upper()
     dst_nm = ac.get("dst")
+    time_position = ac.get("time_position")
+    try:
+        time_position = float(time_position)
+    except (TypeError, ValueError, OverflowError):
+        time_position = None
+    if (time_position is not None
+            and (not math.isfinite(time_position) or time_position <= 0.0)):
+        time_position = None
+    seen_pos = ac.get("seen_pos")
+    if time_position is not None:
+        # Relayed snapshots may sit in a cache after their position report.
+        # Recompute its age from the absolute source timestamp instead of
+        # trusting a frozen `seen_pos` value captured when the cache was filled.
+        seen_pos = max(0.0, time.time() - time_position)
     return {
         # ADS-B often has no callsign for GA/military/unknown traffic. Keep
         # positioned aircraft visible under their ICAO hex instead of dropping them.
@@ -479,6 +603,7 @@ def parse_adsb(ac: dict):
         "lon": ac.get("lon"),
         "alt_baro": ac.get("alt_baro"),
         "alt_geom": ac.get("alt_geom"),
+        "on_ground": ac.get("on_ground"),
         "gs": ac.get("gs"),
         "track": ac.get("track"),
         "baro_rate": ac.get("baro_rate"),
@@ -487,7 +612,8 @@ def parse_adsb(ac: dict):
         "squawk": ac.get("squawk"),
         "emergency": ac.get("emergency"),
         "seen": ac.get("seen"),
-        "seen_pos": ac.get("seen_pos"),
+        "seen_pos": seen_pos,
+        "time_position": time_position,
         "rssi": ac.get("rssi"),
         # Keep the raw nautical-mile value for diagnostics, while the
         # established internal ``dst`` field is always kilometers.
@@ -499,6 +625,41 @@ def parse_adsb(ac: dict):
 
 
 _last_adsb_data = []
+_TRAFFIC_CACHE_LOCK = threading.Lock()
+_TRAFFIC_CACHE_GENERATION = 0
+
+
+def _traffic_cache_generation():
+    with _TRAFFIC_CACHE_LOCK:
+        return _TRAFFIC_CACHE_GENERATION
+
+
+def _store_traffic_cache(aircraft, generation=None):
+    """Store results only if their poll began after the latest cache reset."""
+    global _last_adsb_data
+    with _TRAFFIC_CACHE_LOCK:
+        if generation is not None and generation != _TRAFFIC_CACHE_GENERATION:
+            return False
+        _last_adsb_data = list(aircraft or [])
+        return True
+
+
+def _read_traffic_cache(generation=None):
+    with _TRAFFIC_CACHE_LOCK:
+        if generation is not None and generation != _TRAFFIC_CACHE_GENERATION:
+            return []
+        return list(_last_adsb_data)
+
+
+def clear_cached_traffic():
+    """Drop the fallback snapshot and invalidate responses already in flight."""
+    global _last_adsb_data, _TRAFFIC_CACHE_GENERATION
+    with _TRAFFIC_CACHE_LOCK:
+        _TRAFFIC_CACHE_GENERATION += 1
+        _last_adsb_data = []
+        generation = _TRAFFIC_CACHE_GENERATION
+    log_action("traffic.cache_cleared", generation=generation)
+
 
 # Global OpenSky snapshots are requested only on submitted searches and fetched
 # by the configured proxy's collector, where OAuth credentials remain private.
@@ -527,7 +688,7 @@ class SourceRegistry:
     """Gesundheitsstatus aller Datenquellen (GUI-LEDs, Statusseite, Mesh-Wahl)."""
 
     COOLDOWN_429 = 60.0     # Sekunden: Quelle nach HTTP 429 überspringen
-    DIRECT_SOURCES = ("adsb.lol", "adsb.fi", "opensky")
+    DIRECT_SOURCES = ("adsb.lol", "adsb.fi", "opensky", "planetrack")
 
     def __init__(self, clock=None, sleeper=None):
         self._lock = threading.Lock()
@@ -632,12 +793,15 @@ class SourceRegistry:
             }
 
     def direct_available(self, now=None):
-        """Mindestens eine Direktquelle ist nicht im 429-Cooldown."""
+        """Mindestens eine konfigurierte Direktquelle ist nicht im 429-Cooldown."""
         now = now if now is not None else time.time()
+        sources = self.DIRECT_SOURCES
+        if not traffic_source_config()["planetrack_api_key"]:
+            sources = tuple(name for name in sources if name != "planetrack")
         with self._lock:
-            for n in self.DIRECT_SOURCES:
-                e = self._src.get(n)
-                if e is None or e["cooldown_until"] <= now:
+            for name in sources:
+                entry = self._src.get(name)
+                if entry is None or entry["cooldown_until"] <= now:
                     return True
             return False
 
@@ -755,13 +919,36 @@ def _page_txt_url():
     return ""
 
 
-def proxy_config():
-    """Proxy-URL/-Token: Umgebungsvariable → page.txt → colors.json ("proxy")."""
+def proxy_preferences():
+    """Return stored/effective relay preferences without applying the enabled flag."""
     cfg = COLOR_SCHEME.get("proxy", {}) or {}
-    url = (os.environ.get("LTU_PROXY_URL") or _page_txt_url()
-           or cfg.get("url") or "").strip()
-    token = (os.environ.get("LTU_PROXY_TOKEN") or cfg.get("token") or "").strip()
-    return url.rstrip("/"), token
+    env_url = os.environ.get("LTU_PROXY_URL")
+    runtime_url = _runtime_setting("proxy_url")
+    url = (env_url if env_url else
+           runtime_url if runtime_url else _page_txt_url() or cfg.get("url") or "")
+    env_token = os.environ.get("LTU_PROXY_TOKEN")
+    user_token = _runtime_setting("proxy_token")
+    token = (env_token if env_token is not None else
+             user_token if user_token is not None else cfg.get("token") or "")
+    enabled = _runtime_setting("proxy_enabled", True)
+    return {
+        "enabled": bool(enabled),
+        "url": str(url or "").strip().rstrip("/"),
+        "token": str(token or "").strip(),
+    }
+
+
+def proxy_settings():
+    """Resolve the active web relay URL/token; disabled relays return empty values."""
+    preferences = proxy_preferences()
+    if not preferences["enabled"]:
+        return "", ""
+    return preferences["url"], preferences["token"]
+
+
+def proxy_config():
+    """Backward-compatible alias for the currently enabled web proxy."""
+    return proxy_settings()
 
 
 def bounds_to_radius_km(bounds, center):
@@ -830,8 +1017,11 @@ def _opensky_bbox_credit_cost(bounds):
     return 4
 
 
-def _opensky_convert(states, response=None):
-    """OpenSky-states-Array -> adsb.lol-ähnliche dicts (Feldnamen/Einheiten)."""
+def _opensky_convert(states, response=None, now=None):
+    """OpenSky state vectors -> ADS-B-like records with the source position time."""
+    now = time.time() if now is None else float(now)
+    if not math.isfinite(now):
+        now = time.time()
     out = []
     rejected = []
     rejected_count = 0
@@ -846,6 +1036,15 @@ def _opensky_convert(states, response=None):
                     or not -90.0 <= lat <= 90.0
                     or not -180.0 <= lon <= 180.0):
                 raise ValueError("position is outside geographic range")
+            try:
+                position_time = float(s[3]) if s[3] is not None else None
+            except (TypeError, ValueError, OverflowError):
+                position_time = None
+            if (position_time is not None
+                    and (not math.isfinite(position_time) or position_time <= 0.0)):
+                position_time = None
+            seen_pos = (max(0.0, now - position_time)
+                        if position_time is not None else None)
             on_ground = bool(s[8])
             baro_alt_m = s[7]
             geo_alt_m = s[13]
@@ -862,6 +1061,9 @@ def _opensky_convert(states, response=None):
                 "lon": lon,
                 "alt_baro": alt_baro,
                 "alt_geom": alt_geom,
+                "on_ground": on_ground,
+                "seen_pos": seen_pos,
+                "time_position": position_time,
                 "gs": round(float(s[9]) * 1.94384, 1) if s[9] is not None else None,
                 "track": round(float(s[10]), 1) if s[10] is not None else None,
                 "baro_rate": int(round(float(s[11]) * 196.85)) if s[11] is not None else None,
@@ -879,12 +1081,134 @@ def _opensky_convert(states, response=None):
     return out
 
 
-def fetch_direct(lat, lon, eff_radius, bounds=None):
-    """Direktquellen-Kette: adsb.lol → adsb.fi → OpenSky. None = alles fehlgeschlagen.
-    Quellen im 429-Cooldown werden übersprungen; jeder Versuch wird in
-    ``SOURCES`` protokolliert (Statusanzeige/Mesh)."""
-    global _last_adsb_data
+PLANETRACK_URL = "https://planetrack.ai/v1/sim/v2/point/{lat}/{lon}/{radius}"
+PLANETRACK_MIN_INTERVAL_SEC = 2.5
+_PLANETRACK_AUTH_COOLDOWN_SEC = 300.0
+_PLANETRACK_BLOCK_LOCK = threading.Lock()
+_PLANETRACK_BLOCKED_UNTIL = 0.0
+
+
+def _planetrack_error_text(response):
+    try:
+        detail = response.json().get("detail")
+        if isinstance(detail, dict):
+            return str(detail.get("message") or detail.get("error") or detail)
+        if detail:
+            return str(detail)
+    except Exception:
+        pass
+    return f"HTTP {getattr(response, 'status_code', 'error')}"
+
+
+def _fetch_planetrack_traffic(lat, lon, eff_radius_km, cache_generation=None):
+    """Fetch PlaneTrack's ADS-B-shaped response, or return None to fail over."""
+    global _PLANETRACK_BLOCKED_UNTIL
+    if cache_generation is None:
+        cache_generation = _traffic_cache_generation()
+    config = traffic_source_config()
+    api_key = config["planetrack_api_key"]
+    if not api_key:
+        log_action("traffic.source_request_skipped", source="planetrack",
+                   reason="missing_api_key")
+        return None
+    if SOURCES.cooling("planetrack"):
+        log_action("traffic.source_request_skipped", source="planetrack",
+                   reason="429_cooldown")
+        return None
+    with _PLANETRACK_BLOCK_LOCK:
+        blocked_until = _PLANETRACK_BLOCKED_UNTIL
+    wait_sec = blocked_until - time.monotonic()
+    if wait_sec > 0.0:
+        log_action("traffic.source_request_skipped", source="planetrack",
+                   reason="credential_cooldown", retry_after_sec=round(wait_sec, 1))
+        return None
+    wait_sec = SOURCES.try_request_slot("planetrack", PLANETRACK_MIN_INTERVAL_SEC)
+    if wait_sec > 0.0:
+        log_action("traffic.source_request_skipped", source="planetrack",
+                   reason="request_spacing", retry_after_sec=round(wait_sec, 1))
+        return None
+
+    try:
+        radius_nm = max(1, min(
+            config["planetrack_radius_nm"],
+            int(round(float(eff_radius_km) * 0.539957)),
+        ))
+        latitude, longitude = float(lat), float(lon)
+        if not (math.isfinite(latitude) and math.isfinite(longitude)
+                and -90.0 <= latitude <= 90.0 and -180.0 <= longitude <= 180.0):
+            raise ValueError("invalid request coordinates")
+    except (TypeError, ValueError, OverflowError):
+        log_action("traffic.source_request_skipped", source="planetrack",
+                   reason="invalid_request_area")
+        return None
+
+    url = PLANETRACK_URL.format(
+        lat=f"{latitude:.5f}", lon=f"{longitude:.5f}", radius=radius_nm,
+    )
+    headers = {
+        "User-Agent": API_USER_AGENT,
+        "Accept": "application/json",
+        "api-auth": api_key,
+    }
+    log_action("traffic.source_request_started", source="planetrack",
+               radius_nm=radius_nm)
+    response = None
+    try:
+        response = requests.get(url, headers=headers, timeout=15)
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("ac"), list):
+            raise ValueError("PlaneTrack response has no aircraft list 'ac'")
+        aircraft = payload["ac"]
+        status_code = getattr(response, "status_code", 200)
+        recovered = _TRAFFIC_SOURCE_ERRORS.record_recovery(
+            "direct:planetrack", "traffic.source_request_recovered",
+            source="planetrack", status_code=status_code,
+            aircraft_received=len(aircraft),
+        )
+        if recovered:
+            print("[PlaneTrack] Recovered after a previous error")
+        SOURCES.report("planetrack", True, status_code,
+                       "ok" if aircraft else "ok; 0 aircraft")
+        log_action("traffic.source_request_completed", source="planetrack",
+                   status_code=status_code, aircraft_received=len(aircraft),
+                   empty_response=not bool(aircraft))
+        if aircraft:
+            if not _store_traffic_cache(aircraft, cache_generation):
+                log_action("traffic.cache_response_discarded", source="planetrack",
+                           reason="cache_generation_changed")
+                return None
+            return aircraft
+        return None
+    except Exception as exc:
+        code = _http_code(exc)
+        response_for_log = getattr(exc, "response", None) or response
+        safe_error = str(exc).replace(api_key, "[redacted]") if api_key else str(exc)
+        detail = _planetrack_error_text(response_for_log) if response_for_log else safe_error
+        detail = str(detail).replace(api_key, "[redacted]") if api_key else str(detail)
+        retry_after = _retry_after_seconds(exc) if code == 429 else None
+        if code in (401, 403):
+            with _PLANETRACK_BLOCK_LOCK:
+                _PLANETRACK_BLOCKED_UNTIL = (
+                    time.monotonic() + _PLANETRACK_AUTH_COOLDOWN_SEC
+                )
+        _TRAFFIC_SOURCE_ERRORS.record_failure(
+            "direct:planetrack", "traffic.source_request_failed", safe_error,
+            source="planetrack", status_code=code, detail=detail,
+            error_type=type(exc).__name__,
+        )
+        SOURCES.report("planetrack", False, code, detail,
+                       retry_after=retry_after)
+        print(f"[PlaneTrack] Request failed ({code or 'n/a'}): {detail}")
+        return None
+
+
+def fetch_direct(lat, lon, eff_radius, bounds=None, cache_generation=None):
+    """Automatic direct fallback; configured PlaneTrack is the fourth source."""
+    if cache_generation is None:
+        cache_generation = _traffic_cache_generation()
     headers = {"User-Agent": API_USER_AGENT, "Accept": "application/json"}
+    config = traffic_source_config()
 
     # Die Distanz wird in NM angegeben. adsb.fi fordert fuer neue
     # Integrationen v3 und begrenzt oeffentliche Abfragen auf 250 NM.
@@ -937,7 +1261,10 @@ def fetch_direct(lat, lon, eff_radius, bounds=None):
             log_action("traffic.source_request_completed", source=name,
                        status_code=status_code, aircraft_received=len(ac),
                        empty_response=False)
-            _last_adsb_data = ac
+            if not _store_traffic_cache(ac, cache_generation):
+                log_action("traffic.cache_response_discarded", source=name,
+                           reason="cache_generation_changed")
+                return None
             return ac
         except Exception as e:
             code = _http_code(e)
@@ -1016,7 +1343,10 @@ def fetch_direct(lat, lon, eff_radius, bounds=None):
                                status_code=status_code, aircraft_received=len(ac),
                                empty_response=not bool(ac))
                     if ac:
-                        _last_adsb_data = ac
+                        if not _store_traffic_cache(ac, cache_generation):
+                            log_action("traffic.cache_response_discarded", source="opensky",
+                                       reason="cache_generation_changed")
+                            return None
                         return ac
                 except Exception as e:
                     code = _http_code(e)
@@ -1034,19 +1364,29 @@ def fetch_direct(lat, lon, eff_radius, bounds=None):
                     )
                     if first_failure:
                         print(f"[ADS-B] opensky failed ({code or 'n/a'}): {e}")
+
+    # PlaneTrack is an ordinary fourth direct fallback, never a separately
+    # preferred provider. Its API key remains local to this client; the proxy
+    # collector has an independent collector-only credential file.
+    if config["planetrack_api_key"]:
+        aircraft = _fetch_planetrack_traffic(
+            lat, lon, eff_radius, cache_generation=cache_generation
+        )
+        if aircraft:
+            return aircraft
     return None
 
 
 def fetch_adsb_traffic(lat, lon, radius_km=250, bounds=None):
     """
     Holt Traffic bevorzugt vom eigenen Proxy (index.php), sonst direkt
-    über die Failover-Kette adsb.lol → adsb.fi → OpenSky → letzter Cache.
+    über adsb.lol → adsb.fi → OpenSky → optional PlaneTrack.ai → letzter Cache.
     ``bounds`` = sichtbarer Kartenausschnitt (n, s, e, w):
       * Proxy-Modus:  wird als Bounding Box angefragt (?bbox=…) – der Proxy
         entpackt dann nur die Regionen, die diesen Bereich schneiden.
       * Direkt-Modus: Radius wird aus dem Ausschnitt berechnet (max. 250 km).
     """
-    global _last_adsb_data
+    cache_generation = _traffic_cache_generation()
     url, token = proxy_config()
     if url and _proxy_backoff_active():
         log_action("traffic.proxy_request_skipped", reason="backoff")
@@ -1102,7 +1442,10 @@ def fetch_adsb_traffic(lat, lon, radius_km=250, bounds=None):
                        aircraft_received=len(ac), empty_response=not bool(ac),
                        demand_recorded=demand_recorded)
             if ac:
-                _last_adsb_data = ac
+                if not _store_traffic_cache(ac, cache_generation):
+                    log_action("traffic.cache_response_discarded", source="proxy",
+                               reason="cache_generation_changed")
+                    return []
                 return ac
             log_action("traffic.proxy_empty_response", center=[lat, lon],
                        radius_km=radius_km, bounds=bounds)
@@ -1134,7 +1477,10 @@ def fetch_adsb_traffic(lat, lon, radius_km=250, bounds=None):
         try:
             ac = MESH.client_fetch(lat, lon, eff_radius, bounds)
             if ac:
-                _last_adsb_data = ac
+                if not _store_traffic_cache(ac, cache_generation):
+                    log_action("traffic.cache_response_discarded", source="peer_relay",
+                               reason="cache_generation_changed")
+                    return []
                 return ac
             if ac is not None:
                 log_action("traffic.relay_empty_response", center=[lat, lon],
@@ -1143,18 +1489,24 @@ def fetch_adsb_traffic(lat, lon, radius_km=250, bounds=None):
             SOURCES.report("ersatz", False, None, str(e))
             print(f"[ADS-B] Ersatz-Proxy failed: {e}")
 
-    ac = fetch_direct(lat, lon, eff_radius, bounds)
+    ac = fetch_direct(lat, lon, eff_radius, bounds,
+                      cache_generation=cache_generation)
     if ac is not None:
+        if cache_generation != _traffic_cache_generation():
+            log_action("traffic.cache_response_discarded", source="direct",
+                       reason="cache_generation_changed")
+            return []
         if MESH is not None:
             try:
                 MESH.relay_offer(lat, lon, eff_radius, bounds, ac)
             except Exception:
                 pass
         return ac
-    if _last_adsb_data:
-        log_action("traffic.cached_data_used", aircraft_received=len(_last_adsb_data))
+    cached = _read_traffic_cache(cache_generation)
+    if cached:
+        log_action("traffic.cached_data_used", aircraft_received=len(cached))
         print("[ADS-B] Using cached traffic data")
-        return _last_adsb_data
+        return cached
     log_action("traffic.no_data_available")
     return []
 
@@ -1454,24 +1806,25 @@ def fetch_aircraft_history(hex_code, callsign=None):
         return []
 
 
-# =========================
-# ENGINE
-# =========================
+# Engine
 
 class TrafficEngine:
     """Pollt ADS-B-Daten und erzeugt pro Tick einen UI-State-Dict."""
 
     REFRESH_SEC = 2.0
     STALE_TIMEOUT = 10.0
+    PREDICTION_MIN_ALT_FT = 1000.0
+    PREDICTION_MAX_SEC = 120.0
     MAX_AIRCRAFT = 400
     MAX_TRAIL_POINTS = 400
     TRAIL_POINTS_ALL = 120      # Punkte pro Flugzeug im "Spuren"-Modus
     OWN_MAX_AGE = 10.0          # eigene Position gilt max. 10 s (TCAS)
     TCAS_RADIUS_KM = 80         # Sammelradius um das eigene Flugzeug
 
-    def __init__(self, fetcher=None, history_fetcher=None):
+    def __init__(self, fetcher=None, history_fetcher=None, gate_sync_reader=None):
         self.fetcher = fetcher or fetch_adsb_traffic
         self.history_fetcher = history_fetcher or fetch_aircraft_history
+        self.gate_sync_reader = gate_sync_reader
         self.route_cache = RouteCache()
 
         self.options = {
@@ -1494,6 +1847,7 @@ class TrafficEngine:
         self.selected = None
         self.running = False
         self._thread = None
+        self._loop_generation = 0
         self._lock = threading.RLock()
         self._poll_error_tracker = ErrorStateTracker()
 
@@ -1536,22 +1890,61 @@ class TrafficEngine:
             self._history_suppressed_selection = None
             self._route = None
             self._route_for = None
+            if not already_running:
+                self._loop_generation += 1
+                generation = self._loop_generation
+                self.running = True
+            else:
+                generation = self._loop_generation
         log_action("traffic_engine.start", callsign=target,
                    show_all=self.options.get("show_all"), already_running=already_running)
         if target:
             self._maybe_request_history(target)
         if not already_running:
-            self.running = True
-            self._thread = threading.Thread(target=self._loop, daemon=True,
-                                            name="ADS-B-map-poller")
+            self._thread = threading.Thread(
+                target=self._loop, args=(generation,), daemon=True,
+                name="ADS-B-map-poller",
+            )
             self._thread.start()
         else:
             self._emit()   # sofort Feedback
 
     def stop(self):
-        was_running = self.running
-        self.running = False
+        with self._lock:
+            was_running = self.running
+            self.running = False
+            self._loop_generation += 1
         log_action("traffic_engine.stop", was_running=was_running)
+
+    def clear_all_and_restart(self):
+        """Clear the local live-traffic state, then start a fresh all-aircraft poller."""
+        with self._lock:
+            was_running = self.running
+            self.running = False
+            self._loop_generation += 1  # invalidate any response already in flight
+            self.selected = None
+            self.options["show_all"] = True
+            self._markers.clear()
+            self._last_seen.clear()
+            self._last_info.clear()
+            self._trail = []
+            self._history_trail = []
+            self._history_generation += 1
+            self._history_requested_key = None
+            self._history_request_inflight = False
+            self._history_request_started = 0.0
+            self._history_suppressed_selection = None
+            self._trails.clear()
+            self._route = None
+            self._route_for = None
+            self._emerg_seen.clear()
+            self._alerts.clear()
+            self._center_cmd = None
+            self._zoom_cmd = 0
+        log_action("traffic_engine.clear_all_and_restart", was_running=was_running)
+        clear_cached_traffic()
+        self.start(None)
+        self._emit()
 
     def select(self, callsign):
         target = callsign or None
@@ -1747,7 +2140,7 @@ class TrafficEngine:
         info["lat"], info["lon"] = lat, lon
         with self._lock:
             self._last_info[call] = info
-            self._last_seen[call] = time.time()
+            self._last_seen[call] = time.monotonic()
             self._markers[call] = info
             self.options["center"] = [lat, lon]
             # Do not let a stale pre-search viewport restrict the first poll
@@ -1821,10 +2214,17 @@ class TrafficEngine:
         return rows
 
     # ---------------- Loop ----------------
-    def _loop(self):
-        while self.running:
+    def _loop_is_active(self, generation):
+        with self._lock:
+            return self.running and generation == self._loop_generation
+
+    def _loop(self, generation=None):
+        if generation is None:
+            with self._lock:
+                generation = self._loop_generation
+        while self._loop_is_active(generation):
             try:
-                self._tick()
+                self._tick(generation)
             except Exception as e:
                 first_failure = self._poll_error_tracker.record_failure(
                     "poll", "traffic_engine.poll_failed", e
@@ -1837,9 +2237,20 @@ class TrafficEngine:
                 )
                 if recovered:
                     print("[Engine] Polling nach vorübergehendem Fehler wiederhergestellt")
-            time.sleep(self.REFRESH_SEC)
+            if not self._loop_is_active(generation):
+                break
+            try:
+                interval = float(self.options.get("refresh_interval_sec", self.REFRESH_SEC))
+            except (TypeError, ValueError, OverflowError):
+                interval = self.REFRESH_SEC
+            time.sleep(max(0.25, min(60.0, interval)))
 
-    def _tick(self):
+    def _tick(self, generation=None):
+        with self._lock:
+            if generation is None:
+                generation = self._loop_generation
+            if generation != self._loop_generation:
+                return 0
         opts = self.options
         center = opts.get("center") or [50.033, 8.570]
         own = self._own_fresh()
@@ -1863,7 +2274,10 @@ class TrafficEngine:
         positioned_count = sum(info["lat"] is not None and info["lon"] is not None
                                for info in infos)
         identified_count = sum(bool(info["call"]) for info in infos)
-        shown_count = self._process(infos)
+        shown_count = self._process(infos, generation=generation)
+        if generation != self._loop_generation:
+            log_action("traffic_engine.poll_response_discarded", reason="restart_generation_changed")
+            return 0
         self._emit()
         log_action("traffic_engine.poll_completed", center=query_center,
                    aircraft_received=aircraft_count,
@@ -1873,8 +2287,9 @@ class TrafficEngine:
                    aircraft_shown=shown_count,
                    elapsed_ms=round((time.monotonic() - started) * 1000, 1))
 
-    def _process(self, infos):
+    def _process(self, infos, generation=None):
         now = time.time()
+        now_mono = time.monotonic()
         opts = self.options
         selected = self.selected
         q = (opts.get("search") or "").strip().upper()
@@ -1906,8 +2321,6 @@ class TrafficEngine:
             if typ and call != selected:
                 if typ not in str(info.get("type") or "").upper():
                     continue
-            self._last_seen[call] = now
-            self._last_info[call] = info
             visible.append(info)
 
         if len(visible) > self.MAX_AIRCRAFT:
@@ -1915,19 +2328,45 @@ class TrafficEngine:
             visible.sort(key=lambda i: haversine_km(c[0], c[1], i["lat"], i["lon"]))
             visible = visible[:self.MAX_AIRCRAFT]
         visible_calls = {i["call"] for i in visible}
+        received_calls = {i.get("call") for i in infos if i.get("call")}
 
         with self._lock:
-            # nicht mehr sichtbare/empfangene Flüge entfernen
+            if generation is not None and generation != self._loop_generation:
+                return 0
+            for info in visible:
+                self._last_seen[info["call"]] = now_mono
+                self._last_info[info["call"]] = info
+
+            # Keep only genuinely missing airborne aircraft in dead reckoning;
+            # currently received-but-filtered aircraft must disappear at once.
             for call in list(self._markers):
-                gone = call not in visible_calls
-                if gone and call in {i["call"] for i in infos}:
-                    gone = True
-                elif gone and now - self._last_seen.get(call, 0) < self.STALE_TIMEOUT:
-                    gone = False
-                if gone:
-                    del self._markers[call]
+                if call in visible_calls:
+                    continue
+                if call in received_calls:
+                    self._markers.pop(call, None)
                     self._last_info.pop(call, None)
                     self._last_seen.pop(call, None)
+                    continue
+
+                last_info = self._last_info.get(call) or self._markers[call]
+                seen_at = self._last_seen.get(call)
+                age = max(0.0, now_mono - seen_at) if seen_at is not None else float("inf")
+                if (numeric_alt(last_info) > self.PREDICTION_MIN_ALT_FT
+                        and age <= self.PREDICTION_MAX_SEC):
+                    position = _dead_reckoned_position(last_info, age)
+                    if position is not None:
+                        predicted = dict(last_info)
+                        predicted["lat"], predicted["lon"] = position
+                        predicted["_predicted"] = True
+                        predicted["_prediction_age_sec"] = age
+                        self._markers[call] = predicted
+                        continue
+                if age < self.STALE_TIMEOUT:
+                    continue
+
+                self._markers.pop(call, None)
+                self._last_info.pop(call, None)
+                self._last_seen.pop(call, None)
 
             for info in visible:
                 self._markers[info["call"]] = info
@@ -2012,6 +2451,13 @@ class TrafficEngine:
     # ---------------- State ----------------
     def state(self):
         opts = self.options
+        now_mono = time.monotonic()
+        gate_snapshot = []
+        if self.gate_sync_reader is not None:
+            try:
+                gate_snapshot = self.gate_sync_reader.snapshot()
+            except Exception as exc:
+                print(f"[GateSync] Snapshot unavailable: {exc}")
         with self._lock:
             selected = self.selected
             aircraft = []
@@ -2024,6 +2470,16 @@ class TrafficEngine:
                     rgb = emergency_rgb()
                 elif on_g:
                     rgb = mix_rgb(rgb, GROUND_MIX_COLOR, 0.6)
+                predicted = bool(info.get("_predicted"))
+                prediction_remaining = None
+                if predicted:
+                    seen_at = self._last_seen.get(call, now_mono)
+                    prediction_remaining = max(
+                        0.0,
+                        self.PREDICTION_MAX_SEC - max(0.0, now_mono - seen_at),
+                    )
+                    if prediction_remaining <= 0.0:
+                        continue
                 aircraft.append({
                     "call": call,
                     "lat": info["lat"],
@@ -2038,6 +2494,8 @@ class TrafficEngine:
                     "alt": alt,
                     "gs": info["gs"],
                     "type": info["type"],
+                    "predicted": predicted,
+                    "prediction_remaining_sec": prediction_remaining,
                 })
             aircraft.sort(key=lambda a: a["call"])
 
@@ -2093,6 +2551,7 @@ class TrafficEngine:
                 "running": self.running,
                 "selected": selected,
                 "aircraft": aircraft,
+                "gates": gate_snapshot,
                 "trail": trail,
                 "trails": trails,
                 "route": route,

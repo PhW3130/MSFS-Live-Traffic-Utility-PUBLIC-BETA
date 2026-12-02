@@ -1,8 +1,8 @@
-"""Timestamped file and action logging for the desktop application.
+"""Eine Logdatei pro Programmlauf.
 
-Existing modules use ``print`` for diagnostics, including worker threads. Tee
-stdout and stderr into one per-run log so those messages remain available in a
-windowed/frozen build while still appearing in a developer console when present.
+Viele Module schreiben Diagnose über print(), auch aus Worker-Threads. stdout
+und stderr landen deshalb zusätzlich in der Logdatei, damit die Ausgaben auch
+im gefrorenen Windows-Build noch da sind.
 """
 
 from datetime import datetime
@@ -166,11 +166,11 @@ def _log_directory_candidates(base_dir):
 
 
 def start_file_logging(app_name="LiveTraffic", base_dir=None):
-    """Create a timestamped log file and tee Python output and actions into it.
+    """Open a timestamped log file and tee Python output into it.
 
-    The executable directory is preferred. If it is read-only, use the current
-    user's writable application-data directory instead. Logging setup must not
-    prevent the GUI itself from launching if both locations are unavailable.
+    Prefers the executable's directory and falls back to the user's app-data
+    folder if that is read-only. Logging problems must never stop the GUI from
+    starting.
     """
     global _ACTIVE_SESSION
     base_dir = os.path.abspath(base_dir or _application_directory())

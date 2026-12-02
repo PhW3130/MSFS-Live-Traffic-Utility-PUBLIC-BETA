@@ -6,6 +6,7 @@
 #include <iomanip>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace ltu {
 namespace adsb {
@@ -38,6 +39,15 @@ inline std::string regional_url(const std::string& provider, double lat,
         << "/lon/" << std::fixed << std::setprecision(5) << lon
         << "/dist/" << radius_km_to_nm(radius_km);
     return url.str();
+}
+
+// Keep the collector's ordinary regional failover order explicit and shared
+// with its tests: OpenSky remains the third source; PlaneTrack is fourth.
+inline const std::vector<std::string>& regional_fallback_order() {
+    static const std::vector<std::string> order = {
+        "adsb.lol", "adsb.fi", "opensky", "planetrack"
+    };
+    return order;
 }
 
 } // namespace adsb

@@ -46,7 +46,7 @@ The web host must be reachable by the collector PC and clients. The relay does n
 
 Run `build_all.bat` from a Windows developer prompt. It creates a fresh `rea/` directory with:
 
-- `rea/php/` — `index.php`, `client_demand.php`, and `aircraft_tracks.php` for the web host.
+- `rea/php/` — `index.php`, `client_demand.php`, `aircraft_tracks.php`, and `admin_controls.php` for the web host.
 - `rea/proxy/` — `ltu_collector.exe`, `ltu_collector.ini`, OpenSky credential template, and watchdog/task scripts for the collector PC.
 - `rea/user/MSFS Live Traffic Utility/` — the standalone Qt desktop client and its `page.txt` URL file.
 - `rea/LIESMICH.txt` — generated package notes. The CI workflow also creates `rea/TOKEN-SETUP.txt` for its safe package.
@@ -65,9 +65,9 @@ After building, verify both `rea/proxy/ltu_collector.ini` and `rea/user/MSFS Liv
 
 ### Shared token
 
-`token.txt` belongs beside `build_all.bat` in the repository root and is gitignored. If it is missing, `build_all.bat` generates a cryptographically random 256-bit token. `generate_token.bat` can create or replace it manually and prompts before replacing an existing file. A valid token is one line of 8–256 characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `~`, and `-`.
+`token.txt` belongs in the unshipped `DO NOT UPLOAD/` folder (or the repository root) and is gitignored. If it is missing, `build_all.bat` generates a cryptographically random 256-bit token. `generate_token.bat` can create or replace it manually and prompts before replacing an existing file. A valid token is one line of 8–256 characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `~`, and `-`.
 
-The build applies the same token to `rea/php/index.php` (`LTU_TOKEN`) and `rea/proxy/ltu_collector.ini`. The token is used for authenticated collector pushes, demand polls, source-status reports, history replay, and the admin console. It is not included in desktop client bundles. Keep `token.txt` private, do not commit it, and do not upload it to the web root. After rotating it, rerun `build_all.bat` and redeploy both the generated PHP and collector INI; older copies will no longer authenticate.
+The build applies the same token to `rea/php/index.php` (`LTU_TOKEN`) and `rea/proxy/ltu_collector.ini`. The token is used for authenticated collector pushes, demand polls, source-status reports, history replay, and the admin console, including changes made to global MSFS controls. Desktop clients need no token to read the sanitized shared-control state and do not receive the private token in their bundles. Keep `token.txt` private, do not commit it, and do not upload it to the web root. After rotating it, rerun `build_all.bat` and redeploy both the generated PHP and collector INI; older copies will no longer authenticate.
 
 The GitHub Actions `Build complete distribution (rea)` workflow validates pull requests. On `main`, it builds the package with a non-secret placeholder token, pushes the generated `rea/` files in size-limited commits to a temporary branch, and updates `main` only after the complete upload succeeds. The package is not ready for production until you follow `TOKEN-SETUP.txt` and install your private token. The workflow does not upload an Actions artifact. A `v*` tag separately triggers the desktop Windows release workflow.
 
@@ -172,11 +172,12 @@ Upload these files together into the document root or a dedicated directory on y
 proxy/index.php
 proxy/client_demand.php
 proxy/aircraft_tracks.php
+proxy/admin_controls.php
 ```
 
 For a manual deployment, set `LTU_TOKEN` in `index.php` to the same private value used in the collector INI. `build_all.bat` instead inserts the token into the generated PHP and INI. The web server must be able to write its state files in the relay directory; PHP must also be able to write its system temporary directory. The temporary demand store is outside the web root, file-locked, and set to mode `0600`. No database is needed.
 
-The PHP directory stores `ltu_index.json`, `ltu_source_status.json`, `ltu_clients.json`, `ltu_mesh.json`, `ltu_relay.json`, compressed `ltu_r_<region>.json.gz` region snapshots, and `ltu_h_<region>_<timestamp>.json.gz` replay snapshots; the bounded push log is in the index. Use host access rules to deny direct HTTP downloads of these internal state files and snapshots; clients should use the `index.php` API. Public APIs return sanitized status, not the private token or raw client-demand geometry.
+The PHP directory stores `ltu_index.json`, `ltu_source_status.json`, `ltu_clients.json`, `ltu_mesh.json`, `ltu_relay.json`, `ltu_controls.json`, compressed `ltu_r_<region>.json.gz` region snapshots, and `ltu_h_<region>_<timestamp>.json.gz` replay snapshots; the bounded push log is in the index. `ltu_controls.json` persists the global ICAO-hex exclusion list and clear/restart generation. Use host access rules to deny direct HTTP downloads of these internal state files and snapshots; clients should use the `index.php` API. Public APIs return sanitized status, not the private token or raw client-demand geometry.
 
 ### PHP API and access rules
 
@@ -186,12 +187,14 @@ The PHP directory stores `ltu_index.json`, `ltu_source_status.json`, `ltu_client
 | `?action=push&region=<id>` | Collector, `X-LTU-Token` required | Push an ADS-B `ac[]` payload or OpenSky states for the active region; accepted source/status headers identify the source without exposing credentials. The PHP caps each aircraft payload at 30,000 records. |
 | `?action=source_status&region=<id>` | Collector, `X-LTU-Token` required | Report fetch failures and bounded source metadata such as HTTP status, mode, provider, and freshness window. |
 | `?action=demand` | Collector, `X-LTU-Token` required | Return active coarse demand areas with opaque IDs. The maximum is 64 areas; demand expires after 20 seconds. |
+| `?action=controls` (GET) | Desktop clients, public read-only | Fetch the sanitized global ICAO-hex exclusions and current clear/restart generation. |
+| `?action=controls` (POST) | Admin, `X-LTU-Token` required | Add/remove a global ICAO-hex exclusion or publish a clear/restart command. |
 | `?action=global_search` | Client, public; collector polls protected demand | Queue a one-shot global OpenSky snapshot only after an explicit search; requests are centrally limited to one every 120 seconds and fresh snapshots can be reused for 180 seconds. |
 | `?action=heartbeat` / `?action=logout` | Client, no token | Register client status and mesh heartbeat, or remove the client on orderly shutdown. |
 | `?action=relay_push` / `?action=relay_pull` | Selected relay pushes; clients pull, no shared token | Publish and retrieve the elected peer's filtered traffic through the website. |
 | `?action=healthdata` / `?action=statuspage` | Public, no token | Sanitized live status JSON and HTML status page. The default `index.php` action is the status page. |
 | `?action=status` | Public, no token | Region age/count and a sanitized push log. |
-| `?action=console` | Admin, shared token required | Authenticated management console with region health, traffic, push log, live map, push chart, and replay. |
+| `?action=console` | Admin, shared token required | Authenticated management console with region health, traffic, push log, live map, push chart, replay, and MSFS controls. |
 | `?action=hist&region=<id>&ts=<unix>` | Admin console, shared token required | Retrieve a regional replay snapshot. |
 | `?action=track&hex=<icao>` or `?action=track&flight=<callsign>` | Client, public | Retrieve the sampled one-hour flight path by ICAO hex or callsign; implemented in `aircraft_tracks.php`. |
 
@@ -205,7 +208,7 @@ Open `http://your-server.example/` or `http://your-server.example/index.php` for
 
 The page includes per-region/provider status with HTTP result and a provider-specific freshness window, plus a **client × component** matrix for the proxy, adsb.lol, adsb.fi, OpenSky, and MSFS. Green means healthy, orange indicates HTTP 429/rate limiting, red means down, and gray means not yet reported. Regions with expired source data are marked stale; when there is no active demand, collection is shown as paused.
 
-Open `http://your-server.example/index.php?action=console` for the admin console and authenticate with the private shared token. It provides region status, current aircraft, push logs, a live map with region bounds and altitude-colored traffic, a push-count chart, and per-region replay controls with a time slider and play button. The dashboard refreshes through `fetch` without a full-page reload. Historical snapshots are reduced data, sampled once per minute and retained for approximately 90 minutes.
+Open `http://your-server.example/index.php?action=console` for the admin console and authenticate with the private shared token. It provides region status, current aircraft, push logs, a live map with region bounds and altitude-colored traffic, a push-count chart, per-region replay controls with a time slider and play button, and **MSFS Controls**. Admins can add/remove global persistent ICAO-hex exclusions or publish **Clear all & restart** for connected desktop apps. Clients poll the read-only controls endpoint every ten seconds; they apply global exclusions to local MSFS injection and process each fresh clear/restart generation once. The dashboard refreshes through `fetch` without a full-page reload. Historical snapshots are reduced data, sampled once per minute and retained for approximately 90 minutes.
 
 The collector source sends status updates for the three configured feeds. A source freshness window is separate from the PHP host's own reachability: a stale source status means the upstream collector has not recently reported that feed, not necessarily that the web host is offline.
 

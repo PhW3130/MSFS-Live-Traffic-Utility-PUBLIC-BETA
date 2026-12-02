@@ -17,8 +17,8 @@
  *        Header X-LTU-Token; Body = adsb ac[] oder OpenSky states[]
  *        (X-LTU-Source-Format: opensky loest die Normalisierung aus)
  *   POST ?action=source_status&region=ID         Collector meldet Fetch-Fehler
- *        Header X-LTU-Token, JSON mit HTTP, Modus und freiem Quellnamen
- *                                               (keine OAuth-Credentials/Tokens)
+ *        Header X-LTU-Token, JSON mit HTTP, Modus und freigegebenem Quellnamen
+ *                                               (keine Upstream-Credentials/Tokens)
  *   GET  ?action=traffic&bbox=N,S,E,W          Bereichs-Filter (Preferred)
  *   GET  ?action=traffic&lat=..&lon=..&dist=.. Kreis-Filter (kompatibel)
  *   GET  ?action=status                        Regions-Status + Push-Log
@@ -48,6 +48,8 @@
  *                                              Ports/Router-/Firewall-Konfiguration
  *   GET  ?action=healthdata                    Status-Rohdaten (JSON, oeffentlich)
  *   GET  ?action=demand                        Client-Bereiche + globale Suchanfrage (Token)
+ *   GET  ?action=controls                      globale MSFS-Steuerung (nur Regeln/Aktion)
+ *   POST ?action=controls                      Ausschluss/Clear-Command (Token Pflicht)
  *   GET  ?action=global_search                 OpenSky-Snapshot anfordern/abrufen (oeffentlich)
  *                                              nur nach expliziter Suche; OAuth bleibt beim Collector
  *
@@ -66,7 +68,7 @@
  * Hinweis: Das Verzeichnis muss für den Webserver beschreibbar sein.
  */
 
-// --------------------------- KONFIGURATION ---------------------------
+// KONFIGURATION
 define('LTU_TOKEN',   'CHANGE-ME-BITTE');   // <-- gleiches Token wie im Collector!
 define('LTU_MAX_AGE', 30);                  // Sekunden, bis Regions-Daten als stale gelten
 define('LTU_MAX_AC',  30000);               // Schutz vor Endlos-Payloads pro Push
@@ -97,7 +99,8 @@ define('LTU_GLOBAL_SEARCH_DEMAND', ltu_global_search_store_path(LTU_TOKEN, __DIR
 define('LTU_GLOBAL_SEARCH_TTL', 180);          // nur waehrend einer aktiven Suche sammeln
 define('LTU_GLOBAL_SEARCH_MIN_INTERVAL', 120); // OpenSky-Quota: zentral max. alle 120 s
 define('LTU_GLOBAL_SEARCH_CACHE_TTL', 180);    // frischen globalen OpenSky-Snapshot wiederverwenden
-// ---------------------------------------------------------------------
+define('LTU_CONTROLS', __DIR__ . '/ltu_controls.json');
+require_once __DIR__ . '/admin_controls.php';
 
 ini_set('memory_limit', '512M');
 header('Content-Type: application/json; charset=utf-8');
@@ -156,9 +159,12 @@ function ltu_source_max_age($source) {
 }
 
 // OpenSky /states/all: konvertiert die State-Vectoren in das interne ac-Format.
-function ltu_opensky_to_adsb($payload) {
+function ltu_opensky_to_adsb($payload, $now = null) {
     if (!is_array($payload) || !array_key_exists('states', $payload)
         || ($payload['states'] !== null && !is_array($payload['states']))) return null;
+    if ($now === null) $now = microtime(true);
+    if (!is_numeric($now) || !is_finite(floatval($now))) $now = microtime(true);
+    $now = floatval($now);
     $out = array();
     foreach ((array)$payload['states'] as $state) {
         if (!is_array($state) || count($state) < 17
@@ -177,6 +183,12 @@ function ltu_opensky_to_adsb($payload) {
                   : ($on_ground ? 'ground' : null);
         $alt_geom = $geo_alt_m !== null
                   ? intval(round(floatval($geo_alt_m) * 3.28084)) : null;
+        $time_position = (isset($state[3]) && is_numeric($state[3])
+                          && is_finite(floatval($state[3]))
+                          && floatval($state[3]) > 0.0)
+                       ? floatval($state[3]) : null;
+        $seen_pos = ($time_position !== null)
+                  ? max(0.0, $now - $time_position) : null;
         $flight = isset($state[1]) && is_scalar($state[1])
                 ? strtoupper(trim((string)$state[1])) : '';
         $ac = array(
@@ -186,6 +198,9 @@ function ltu_opensky_to_adsb($payload) {
             'lon' => $lon,
             'alt_baro' => $alt_baro,
             'alt_geom' => $alt_geom,
+            'on_ground' => $on_ground,
+            'seen_pos' => $seen_pos,
+            'time_position' => $time_position,
             'gs' => isset($state[9]) && is_numeric($state[9])
                   ? round(floatval($state[9]) * 1.94384, 1) : null,
             'track' => isset($state[10]) && is_numeric($state[10])
@@ -201,6 +216,26 @@ function ltu_opensky_to_adsb($payload) {
         if (count($out) >= LTU_MAX_AC) break;
     }
     return array('ac' => $out);
+}
+
+// Preserve absolute position times while snapshots are cached between pushes.
+function ltu_add_position_timestamps($aircraft, $now = null) {
+    if (!is_array($aircraft)) return array();
+    if ($now === null) $now = microtime(true);
+    if (!is_numeric($now) || !is_finite(floatval($now))) $now = microtime(true);
+    $now = floatval($now);
+    foreach ($aircraft as &$ac) {
+        if (!is_array($ac)) continue;
+        if (isset($ac['time_position']) && is_numeric($ac['time_position'])
+            && is_finite(floatval($ac['time_position']))
+            && floatval($ac['time_position']) > 0.0) continue;
+        if (!isset($ac['seen_pos']) || !is_numeric($ac['seen_pos'])) continue;
+        $age = floatval($ac['seen_pos']);
+        if (!is_finite($age) || $age < 0.0) continue;
+        $ac['time_position'] = max(0.0, $now - $age);
+    }
+    unset($ac);
+    return $aircraft;
 }
 
 function ltu_region_file($id) {
@@ -305,9 +340,7 @@ function ltu_source_status_update($region, $ok, $http, $mode = null,
         if (!is_array($entry) || !isset($entry['t'])
             || ($now - intval($entry['t'])) > 86400) unset($d[$id]);
     }
-    if (!in_array($source, array('adsb.lol', 'adsb.fi', 'opensky'), true)) {
-        $source = 'adsb.lol';
-    }
+    if (!ltu_source_name_is_valid($source)) $source = 'adsb.lol';
     if ($mode === 'global' && $source !== 'opensky') return false;
     $entry = array('source' => $source, 'ok' => (bool)$ok,
                    'http' => intval($http), 't' => $now);
@@ -525,7 +558,48 @@ function ltu_lon_in_bbox($lon, $bbox) {
     return false;
 }
 
-// ----------------------------- KONSOLE -----------------------------
+// SHARED MSFS CONTROLS
+// Read access exposes only ICAO-hex exclusions and a short-lived clear command;
+// writes remain protected by the shared admin/collector token.
+if ($action === 'controls') {
+    $method = isset($_SERVER['REQUEST_METHOD'])
+            ? strtoupper((string)$_SERVER['REQUEST_METHOD']) : 'GET';
+    if ($method === 'GET') {
+        $state = ltu_controls_load(LTU_CONTROLS);
+        if ($state === null) {
+            ltu_out(array('ok' => false, 'error' => 'controls unavailable'), 503);
+        }
+        ltu_out(array_merge(array('ok' => true, 'now' => time()), $state));
+    }
+    if ($method !== 'POST') {
+        ltu_out(array('ok' => false, 'error' => 'method not allowed'), 405);
+    }
+    if (!ltu_token_ok()) {
+        ltu_out(array('ok' => false, 'error' => 'unauthorized'), 401);
+    }
+    $payload = json_decode(file_get_contents('php://input'), true);
+    if (!is_array($payload) || !isset($payload['command'])
+        || !is_scalar($payload['command'])) {
+        ltu_out(array('ok' => false, 'error' => 'bad payload'), 400);
+    }
+    $command = (string)$payload['command'];
+    if (!in_array($command, array('ignore_add', 'ignore_remove', 'clear_restart'), true)) {
+        ltu_out(array('ok' => false, 'error' => 'bad command'), 400);
+    }
+    $hex = isset($payload['hex']) && is_scalar($payload['hex'])
+         ? (string)$payload['hex'] : '';
+    if (($command === 'ignore_add' || $command === 'ignore_remove')
+        && ltu_controls_normalize_hex($hex) === '') {
+        ltu_out(array('ok' => false, 'error' => 'bad aircraft hex'), 400);
+    }
+    $state = ltu_controls_update($command, $hex, LTU_CONTROLS, time());
+    if ($state === null) {
+        ltu_out(array('ok' => false, 'error' => 'controls write failed'), 500);
+    }
+    ltu_out(array_merge(array('ok' => true, 'now' => time()), $state));
+}
+
+// KONSOLE
 if ($action === 'console') {
     if (!ltu_token_ok()) {
         $hint = isset($_GET['token']) ? '<p style="color:#e94560;margin:0 0 12px">Token falsch – bitte erneut versuchen.</p>' : '';
@@ -586,8 +660,11 @@ th{color:var(--mut);font-weight:600}
 select,button{background:#0f3460;color:#dfe6f3;border:1px solid #2a3245;border-radius:6px;padding:4px 10px;cursor:pointer;font:inherit}
 button:hover{border-color:var(--acc)}
 input[type=range]{width:100%;accent-color:var(--acc)}
+input[type=text]{min-width:0;flex:1;background:#0f1726;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:5px 8px;font:inherit}
+button.danger{background:#542431;border-color:#754050}
 .mut{color:var(--mut);font-size:11px}
 #chart{margin-top:8px}
+#controlsStatus{margin:4px 0 8px}
 </style></head><body>
 <header><div class="dot" id="dot"></div><h1>LTU Proxy &ndash; Konsole</h1>
 <span class="mut" id="upd"></span>
@@ -602,6 +679,14 @@ input[type=range]{width:100%;accent-color:var(--acc)}
 <div id="map"></div>
 <div class="side">
   <div class="card"><h2>Regionen <span class="mut">(Klick = Live-Ansicht)</span></h2><div id="regions"></div></div>
+  <div class="card"><h2>MSFS-Steuerung</h2>
+    <div class="row"><input id="ignoreHex" type="text" maxlength="16" placeholder="ICAO-Hex" aria-label="ICAO-Hex">
+      <button id="addIgnore">Flieger auslassen</button></div>
+    <div class="row"><button id="clearRestart" class="danger">Alles l&ouml;schen &amp; neustarten</button></div>
+    <div class="mut">Globale Regeln gelten f&uuml;r verbundene Desktop-Apps. Ausschl&uuml;sse bleiben gespeichert, bis sie entfernt werden.</div>
+    <div id="controlsStatus" class="mut">Steuerungsdaten werden geladen &hellip;</div>
+    <div id="ignoredAircraft"></div>
+  </div>
   <div class="card"><h2>Replay &amp; Pushes</h2>
     <div class="row">
       <select id="rRegion" style="flex:1"></select>
@@ -630,6 +715,43 @@ const $id = (x) => document.getElementById(x);
 function esc(s){ return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;"); }
 function fmtTime(ts){ return new Date(ts*1000).toLocaleTimeString(); }
 function histOf(id){ const r = REGIONS[id]; return (r && r.hist) ? r.hist : []; }
+
+let CONTROL_STATE = {ignored_hex:[], revision:0};
+function renderControls(){
+  const hexes = Array.isArray(CONTROL_STATE.ignored_hex) ? CONTROL_STATE.ignored_hex : [];
+  $id("ignoredAircraft").innerHTML = hexes.length
+    ? "<table><tr><th>Ausgeschlossene ICAO-Hex</th><th></th></tr>" +
+      hexes.map(hex=>`<tr><td>${esc(hex)}</td><td><button class="removeIgnore" data-hex="${esc(hex)}">Entfernen</button></td></tr>`).join("") + "</table>"
+    : "<span class=\"mut\">Keine globalen Flugzeug-Ausnahmen.</span>";
+  document.querySelectorAll("button.removeIgnore").forEach(button=>{
+    button.onclick = ()=>mutateControls("ignore_remove", button.dataset.hex);
+  });
+}
+
+function refreshControls(){
+  fetch("?action=controls", {cache:"no-store"})
+    .then(r=>r.json()).then(d=>{
+      if (!d.ok) throw new Error(d.error || "Steuerungsdaten nicht verfügbar");
+      CONTROL_STATE = d;
+      renderControls();
+      $id("controlsStatus").textContent = `Revision ${d.revision} · letzte globale Aktion ${d.clear_generation || 0}`;
+    }).catch(()=>{ $id("controlsStatus").textContent = "Steuerungsdaten konnten nicht geladen werden."; });
+}
+
+function mutateControls(command, hex=""){
+  fetch("?action=controls", {
+    method:"POST", headers:{"Content-Type":"application/json", "X-LTU-Token":TOKEN},
+    body:JSON.stringify({command, hex})
+  }).then(r=>r.json()).then(d=>{
+    if (!d.ok) throw new Error(d.error || "Aktion fehlgeschlagen");
+    CONTROL_STATE = d;
+    renderControls();
+    $id("controlsStatus").textContent = command === "clear_restart"
+      ? "Neustart an verbundene Desktop-Apps gesendet."
+      : `Globale Ausnahmen aktualisiert (${d.ignored_hex.length}).`;
+    if (command === "ignore_add") $id("ignoreHex").value = "";
+  }).catch(error=>{ $id("controlsStatus").textContent = error.message; });
+}
 
 function renderBase(){
   const now = Math.floor(Date.now()/1000);
@@ -794,11 +916,27 @@ $id("rRegion").onchange = ()=>{
   loadHist();
 };
 $id("rPlay").onclick = ()=>{ replaying ? stopReplay() : startReplay(); };
+$id("addIgnore").onclick = ()=>{
+  const hex = $id("ignoreHex").value.trim().toUpperCase();
+  if (!/^[A-F0-9]{1,16}$/.test(hex)) {
+    $id("controlsStatus").textContent = "Bitte eine gültige ICAO-Hex-Kennung eingeben.";
+    return;
+  }
+  mutateControls("ignore_add", hex);
+};
+$id("ignoreHex").onkeydown = (event)=>{ if (event.key === "Enter") $id("addIgnore").click(); };
+$id("clearRestart").onclick = ()=>{
+  if (confirm("Alle von Live Traffic injizierten Flugzeuge und die Traffic-Anzeige auf verbundenen Desktop-Apps löschen und neu starten?")) {
+    mutateControls("clear_restart");
+  }
+};
 
 renderBase();
 renderChart();
 refreshRegionOptions();
+refreshControls();
 setInterval(refresh, 5000);
+setInterval(refreshControls, 5000);
 </script></body></html>';
 }
 
@@ -852,7 +990,7 @@ footer{max-width:1100px;margin:20px auto 0;padding:0 20px}
 <div id="regions"></div>
 </main>
 <footer class="mut">Auto-Refresh alle 5 s &middot; Daten: <code>?action=healthdata</code> &middot;
-  Der Collector fragt adsb.lol und <a href="https://adsb.fi/" target="_blank" rel="noopener">adsb.fi</a> nur f&uuml;r aktuell angefragte Client-Bereiche ab und pausiert ohne aktive Nachfrage. Bei Ausfall beider kostenlosen Quellen kann OpenSky die angefragte Region per OAuth2 erg&auml;nzen; OpenSky ist nur f&uuml;r Forschung/nicht-kommerzielle Nutzung und die Zugangsdaten bleiben lokal auf dem Collector-PC. Clients melden ihren Status per Heartbeat. F&auml;llt der Proxy aus (oder liefert HTTP 429), w&auml;hlt der Server zuf&auml;llig einen Ersatz-Proxy &ndash; bei dessen Ausfall den n&auml;chsten. Der Ersatz schiebt seine Daten auf diese Seite (Web-Relay), alle anderen holen sie dort: alles &uuml;ber die Webseite, ganz ohne Router-/Firewall-Konfiguration.</footer>
+  Der Collector fragt adsb.lol, <a href="https://adsb.fi/" target="_blank" rel="noopener">adsb.fi</a>, danach OpenSky und zuletzt optional PlaneTrack.ai nur f&uuml;r aktuell angefragte Client-Bereiche ab; ohne aktive Nachfrage pausieren alle Upstreams. PlaneTrack-Zugangsdaten bleiben ausschlie&szlig;lich lokal auf dem Collector-PC und erscheinen nicht im Status. OpenSky ist nur f&uuml;r Forschung/nicht-kommerzielle Nutzung; seine Zugangsdaten bleiben ebenfalls lokal. Clients melden ihren Status per Heartbeat. F&auml;llt der Proxy aus (oder liefert HTTP 429), w&auml;hlt der Server zuf&auml;llig einen Ersatz-Proxy &ndash; bei dessen Ausfall den n&auml;chsten. Der Ersatz schiebt seine Daten auf diese Seite (Web-Relay), alle anderen holen sie dort: alles &uuml;ber die Webseite, ganz ohne Router-/Firewall-Konfiguration.</footer>
 <script>
 let DATA = null;
 const COMPS = ["proxy","adsb.lol","adsb.fi","opensky","ersatz","msfs"];
@@ -933,7 +1071,8 @@ function render(){
     const label = !fresh ? "veraltet" : (s.ok ? "erreichbar" : (s.http ? `HTTP ${s.http}` : "keine HTTP-Antwort"));
     const cls = !fresh ? "warn" : (s.ok ? "ok" : "bad");
     const service = s.source === "opensky" ? "OpenSky OAuth2"
-      : (s.source === "adsb.fi" ? "adsb.fi (kostenlos)" : "adsb.lol (kostenlos)");
+      : (s.source === "planetrack" ? "PlaneTrack.ai (Collector)"
+      : (s.source === "adsb.fi" ? "adsb.fi (kostenlos)" : "adsb.lol (kostenlos)"));
     const mode = s.mode === "global" ? "globale OpenSky-Suche"
       : (s.mode === "demand" ? "aktive Client-Bereiche"
       : (s.mode === "regional" ? "Regionen" : "-"));
@@ -991,7 +1130,7 @@ setInterval(refresh, 5000);
 </script></body></html>';
 }
 
-// ----------------------------- PUSH (Collector, asynchron pro Region) -----------------------------
+// PUSH (Collector, asynchron pro Region)
 if ($action === 'push') {
     if (!ltu_token_ok()) {
         ltu_out(array('error' => 'unauthorized'), 401);
@@ -1007,9 +1146,7 @@ if ($action === 'push') {
     $data = json_decode($raw, true);
     $source_name = isset($_SERVER['HTTP_X_LTU_SOURCE_NAME'])
                  ? (string)$_SERVER['HTTP_X_LTU_SOURCE_NAME'] : 'adsb.lol';
-    if (!in_array($source_name, array('adsb.lol', 'adsb.fi', 'opensky'), true)) {
-        $source_name = 'adsb.lol';
-    }
+    if (!ltu_source_name_is_valid($source_name)) $source_name = 'adsb.lol';
     $source_format = isset($_SERVER['HTTP_X_LTU_SOURCE_FORMAT'])
                    ? strtolower(trim((string)$_SERVER['HTTP_X_LTU_SOURCE_FORMAT'])) : 'adsb';
     if ($source_format === 'opensky' && $source_name === 'opensky') {
@@ -1018,7 +1155,9 @@ if ($action === 'push') {
     if (!is_array($data) || !isset($data['ac']) || !is_array($data['ac'])) {
         ltu_out(array('error' => 'bad payload, expected adsb ac[] or OpenSky states[]'), 400);
     }
-    $ac = array_slice($data['ac'], 0, LTU_MAX_AC);
+    $ac = ltu_add_position_timestamps(
+        array_slice($data['ac'], 0, LTU_MAX_AC), microtime(true)
+    );
     $track_records = ltu_track_record_batch($ac, time());
     ltu_track_prune_expired(time());
     $source_max_age = isset($_SERVER['HTTP_X_LTU_SOURCE_MAX_AGE'])
@@ -1125,7 +1264,7 @@ if ($action === 'push') {
                   'tracked' => $track_records, 'hist' => ($hist_ts !== null), 't' => time()));
 }
 
-// ------------------- COLLECTOR_SOURCE_STATUS (Fetch-Fehler, token-geschuetzt) --
+// COLLECTOR_SOURCE_STATUS (Fetch-Fehler, token-geschuetzt)
 if ($action === 'source_status') {
     if (!ltu_token_ok()) {
         ltu_out(array('error' => 'unauthorized'), 401);
@@ -1153,7 +1292,7 @@ if ($action === 'source_status') {
     }
     $source = isset($p['source']) && is_scalar($p['source'])
             ? (string)$p['source'] : 'adsb.lol';
-    if (!in_array($source, array('adsb.lol', 'adsb.fi', 'opensky'), true)) {
+    if (!ltu_source_name_is_valid($source)) {
         ltu_out(array('error' => 'bad source'), 400);
     }
     if ($mode === 'global' && $source !== 'opensky') {
@@ -1170,7 +1309,7 @@ if ($action === 'source_status') {
     ltu_out(array('ok' => true, 'region' => $id, 't' => time()));
 }
 
-// -------- GLOBAL_SEARCH (Clients request a one-shot global OpenSky snapshot) --
+// GLOBAL_SEARCH (Clients request a one-shot global OpenSky snapshot)
 if ($action === 'global_search') {
     $now = time();
     $idx = ltu_load_index();
@@ -1228,7 +1367,7 @@ if ($action === 'global_search') {
                            ? 'OpenSky search request was not queued' : null));
 }
 
-// ------------------- CLIENT_DEMAND (Collector, token-geschuetzt) ------------
+// CLIENT_DEMAND (Collector, token-geschuetzt)
 if ($action === 'demand') {
     if (!ltu_token_ok()) {
         ltu_out(array('error' => 'unauthorized'), 401);
@@ -1242,7 +1381,7 @@ if ($action === 'demand') {
                   'global_search' => $global_search, 'regions' => $regions));
 }
 
-// ----------------------------- STATUS -----------------------------
+// STATUS
 if ($action === 'status') {
     $idx = ltu_load_index();
     $now = time();
@@ -1267,7 +1406,7 @@ if ($action === 'status') {
     ));
 }
 
-// ----------------------------- HIST (Replay-Snapshots fuer die Konsole) -----
+// HIST (Replay-Snapshots fuer die Konsole)
 if ($action === 'hist') {
     if (!ltu_token_ok()) {
         ltu_out(array('error' => 'unauthorized'), 401);
@@ -1294,7 +1433,7 @@ if ($action === 'hist') {
     ltu_out($snap);
 }
 
-// ------------------- TRACK (Letzte Stunde pro ICAO-Hex, offen) ----------------
+// TRACK (Letzte Stunde pro ICAO-Hex, offen)
 if ($action === 'track') {
     $hex = (isset($_GET['hex']) && is_scalar($_GET['hex']))
          ? strtolower(trim((string)$_GET['hex'])) : '';
@@ -1320,7 +1459,7 @@ if ($action === 'track') {
     ));
 }
 
-// ------------------- LOGOUT (Client meldet sich sofort ab) ------------------
+// LOGOUT (Client meldet sich sofort ab)
 if ($action === 'logout') {
     if (!isset($_SERVER['REQUEST_METHOD']) || $_SERVER['REQUEST_METHOD'] !== 'POST') {
         ltu_out(array('error' => 'method not allowed'), 405);
@@ -1354,7 +1493,7 @@ if ($action === 'logout') {
     ltu_out(array('ok' => true, 'removed' => $removed, 'uid' => $uid, 't' => time()));
 }
 
-// ------------------- HEARTBEAT (Client-Status, offen, rate-limited) --------
+// HEARTBEAT (Client-Status, offen, rate-limited)
 if ($action === 'heartbeat') {
     $raw = file_get_contents('php://input');
     $hb = json_decode($raw, true);
@@ -1427,7 +1566,7 @@ if ($action === 'heartbeat') {
     ));
 }
 
-// ------------- RELAY_PUSH (nur der gewaehlte Ersatz-Proxy, ohne Token) ------
+// RELAY_PUSH (nur der gewaehlte Ersatz-Proxy, ohne Token)
 if ($action === 'relay_push') {
     $raw = file_get_contents('php://input');
     $p = json_decode($raw, true);
@@ -1444,7 +1583,9 @@ if ($action === 'relay_push') {
     if (isset($p['bbox']) && is_array($p['bbox']) && count($p['bbox']) === 4) {
         $bbox = array_map('floatval', $p['bbox']);
     }
-    $ac = array_slice($p['ac'], 0, LTU_MAX_AC);
+    $ac = ltu_add_position_timestamps(
+        array_slice($p['ac'], 0, LTU_MAX_AC), microtime(true)
+    );
     $track_records = ltu_track_record_batch($ac, time());
     ltu_track_prune_expired(time());
     $rname = (isset($p['name']) && is_scalar($p['name']))
@@ -1462,7 +1603,7 @@ if ($action === 'relay_push') {
                   'tracked' => $track_records, 't' => $nowf));
 }
 
-// ------------- RELAY_PULL (Clients holen Traffic vom Web-Relay, offen) ------
+// RELAY_PULL (Clients holen Traffic vom Web-Relay, offen)
 if ($action === 'relay_pull') {
     $rl = ltu_json_load(LTU_RELAY);
     $nowf = microtime(true);
@@ -1502,7 +1643,7 @@ if ($action === 'relay_pull') {
                   'ersatz' => isset($rl['name']) ? $rl['name'] : null));
 }
 
-// ------------------- HEALTHDATA (JSON fuer die Statusseite, offen) ----------
+// HEALTHDATA (JSON fuer die Statusseite, offen)
 if ($action === 'healthdata') {
     $idx = ltu_load_index();
     $cl = ltu_load_clients();
@@ -1573,12 +1714,12 @@ if ($action === 'healthdata') {
     ));
 }
 
-// ------------------- STATUSPAGE (oeffentliche Statusanzeige) ----------------
+// STATUSPAGE (oeffentliche Statusanzeige)
 if ($action === 'statuspage') {
     ltu_html(ltu_statuspage_html());
 }
 
-// ----------------------------- TRAFFIC (Clients, Bereichs-Filter) -----------------------------
+// TRAFFIC (Clients, Bereichs-Filter)
 // Jeder echte Traffic-Read erneuert nur einen grob gerasterten Bereich. Der
 // Collector fragt diese Bereiche token-geschuetzt ab und pausiert nach Ablauf.
 $demand_recorded = false;

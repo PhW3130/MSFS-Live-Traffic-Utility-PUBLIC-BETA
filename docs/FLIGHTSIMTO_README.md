@@ -45,7 +45,7 @@ Third-party components, assets, models, map tiles, and data remain under their r
 
 ## Support and feedback
 
-For bug reports and feature requests, use the [project's GitHub repository](https://github.com/PhW3130/Live-Traffic/issues). When reporting an issue, include the application log from the `logs` folder where possible, and remove any personal or sensitive information first.
+For bug reports and feature requests, use the [project's GitHub repository](https://github.com/PhW3130/MSFS-Live-Traffic-Utility-PUBLIC-BETA/issues). When reporting an issue, include the application log from the `logs` folder where possible, and remove any personal or sensitive information first.
 
 ## Disclaimer
 
@@ -100,7 +100,7 @@ Drittanbieter-Komponenten, Dateien, Modelle, Kartenkacheln und Daten bleiben jew
 
 ## Support und Rückmeldungen
 
-Fehlerberichte und Funktionswünsche bitte über das [GitHub-Repository des Projekts](https://github.com/PhW3130/Live-Traffic/issues) einreichen. Wenn möglich, füge das Anwendungsprotokoll aus dem Ordner `logs` bei und entferne vorher persönliche oder vertrauliche Angaben.
+Fehlerberichte und Funktionswünsche bitte über das [GitHub-Repository des Projekts](https://github.com/PhW3130/MSFS-Live-Traffic-Utility-PUBLIC-BETA/issues) einreichen. Wenn möglich, füge das Anwendungsprotokoll aus dem Ordner `logs` bei und entferne vorher persönliche oder vertrauliche Angaben.
 
 ## Haftungshinweis
 

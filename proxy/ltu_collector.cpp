@@ -1,12 +1,10 @@
-// ============================================================================
 // ltu_collector.cpp – ADS-B-Sammler für MSFS Live Traffic Utility (Server-PC)
-// ============================================================================
 // Nachfragegesteuerte Sammlung:
 //   * Der PHP-Proxy merkt sich nur grobe Bereiche aus aktuellen action=traffic-
 //     Anfragen. Der Collector holt diese Bereiche token-geschuetzt ab.
 //   * Ohne Nachfrage innerhalb von 20 s werden alle Upstream-Abfragen pausiert.
 //   * Es werden ausschliesslich Regional-Feeds um aktive Client-Bereiche genutzt;
-//     adsb.lol -> adsb.fi -> optional begrenztes OpenSky /states/all.
+//     adsb.lol -> adsb.fi -> optional OpenSky -> optional PlaneTrack.ai.
 //   * Optional konfigurierte --region-Eintraege sind ein Allowlist-Filter und
 //     starten selbst keine Abfragen. Es gibt keinen globalen Feed-/Rasterlauf.
 //   * Provider werden feedweit auf mindestens 1 s Abstand gedrosselt; OpenSky
@@ -26,7 +24,7 @@
 //     Eingebaute Defaults: URL http://dnd.59-seconds.com/ltu/index.php,
 //     Token 'CHANGE-ME-BITTE' (Repo-Default der PHP), Nachfrage-Poll 5 s.
 //     Es werden nur aktuell angefragte Client-Bereiche gesammelt; ohne Nachfrage
-//     fuer 20 s werden alle ADS-B-/OpenSky-Upstream-Abfragen pausiert.
+//     fuer 20 s werden alle Upstream-Abfragen einschliesslich PlaneTrack pausiert.
 //   Konfiguration optional per ltu_collector.ini NEBEN DER EXE (Vorlage:
 //   ltu_collector.example.ini):
 //     url=http://dnd.59-seconds.com/ltu/index.php
@@ -36,7 +34,6 @@
 //   CLI-Argumente haben Vorrang (Kompatibilitaet):
 //   ltu_collector.exe --url ... --token GEHEIMES_TOKEN --interval 5
 //                     --region 50.03,8.57,250 --region 52.52,13.40,250
-// ============================================================================
 
 #ifndef _WIN32
 #error "ltu_collector ist ein Windows-Programm (WinHTTP)."
@@ -80,6 +77,7 @@
 #include <iterator>
 
 #include "opensky_auth.h"
+#include "planetrack_auth.h"
 
 #pragma comment(lib, "winhttp.lib")
 
@@ -134,9 +132,7 @@ std::string now_str() {
     return buf;
 }
 
-// ---------------------------------------------------------------------------
 // Minimaler WinHTTP-Client (Session-Handle ist thread-sicher).
-// ---------------------------------------------------------------------------
 class HttpClient {
 public:
     explicit HttpClient(const std::string& user_agent) {
@@ -398,6 +394,7 @@ struct Config {
     std::string url = "http://dnd.59-seconds.com/ltu/index.php";
     std::string token = "CHANGE-ME-BITTE";
     std::string opensky_credentials = "credentials.json"; // nur neben der Collector-EXE
+    std::string planetrack_credentials = "planetrack_credentials.json";
     std::vector<Region> regions;  // optionaler Allowlist-Filter fuer Client-Nachfrage
 };
 
@@ -408,7 +405,8 @@ void usage(const char* argv0) {
            "  CLI (alles optional): [--url PROXY_URL] [--token TOKEN] [--interval SEK]\n"
            "          [--region LAT,LON,RADIUS]   (wiederholbar; Allowlist)\n"
            "          [--lat LAT --lon LON [--radius KM]]  (Allowlist-Shortcut)\n"
-           "  INI-Keys: url= token= interval= opensky_interval= opensky_credentials= region=\n"
+           "  INI-Keys: url= token= interval= opensky_interval= opensky_credentials=\n"
+           "            planetrack_credentials= region=\n"
            "  Sammelt nur aktuell angefragte Client-Bereiche; ohne Nachfrage wird pausiert.\n", argv0);
 }
 
@@ -428,7 +426,7 @@ bool parse_region(const std::string& s, Region& out, int idx) {
     return true;
 }
 
-// ---------------- Konfig-Datei: ltu_collector.ini neben der exe --------------
+// Konfig-Datei: ltu_collector.ini neben der exe
 //INI-PARSE-START
 std::string ini_trim(const std::string& s) {
     size_t a = s.find_first_not_of(" \t\r\n");
@@ -438,7 +436,8 @@ std::string ini_trim(const std::string& s) {
 }
 
 // Liest key=wert-Zeilen; ';'/'#' Kommentar, [Sektionen] ignoriert.
-// Keys: url, token, interval, opensky_interval, opensky_credentials, region (wiederholbar). Retour: Datei gefunden?
+// Keys: url, token, interval, opensky_interval, opensky_credentials,
+// planetrack_credentials, region (wiederholbar). Retour: Datei gefunden?
 bool read_ini_file(const std::string& path, Config& cfg) {
     std::ifstream f(path.c_str());
     if (!f.is_open()) return false;
@@ -458,6 +457,7 @@ bool read_ini_file(const std::string& path, Config& cfg) {
         else if (key == "interval") cfg.interval = std::max(1, atoi(val.c_str()));
         else if (key == "opensky_interval") cfg.opensky_interval = std::max(120, atoi(val.c_str()));
         else if (key == "opensky_credentials") cfg.opensky_credentials = val;
+        else if (key == "planetrack_credentials") cfg.planetrack_credentials = val;
         else if (key == "region") {
             Region r;
             if (parse_region(val, r, (int)cfg.regions.size())) cfg.regions.push_back(r);
@@ -490,6 +490,13 @@ std::string ini_path_next_to_exe() {
 
 std::string opensky_credentials_path(const Config& cfg) {
     const std::string& name = cfg.opensky_credentials;
+    if (name.find(':') != std::string::npos
+        || (!name.empty() && (name[0] == '\\' || name[0] == '/'))) return name;
+    return sibling_path(name);
+}
+
+std::string planetrack_credentials_path(const Config& cfg) {
+    const std::string& name = cfg.planetrack_credentials;
     if (name.find(':') != std::string::npos
         || (!name.empty() && (name[0] == '\\' || name[0] == '/'))) return name;
     return sibling_path(name);
@@ -757,7 +764,7 @@ DemandFetchResult fetch_demand_provider(HttpClient& http, const Config& cfg,
     return DEMAND_SOURCE_FAILED;
 }
 
-void fetch_demand_from_opensky(HttpClient& http, const Config& cfg,
+DemandFetchResult fetch_demand_from_opensky(HttpClient& http, const Config& cfg,
                                const ltu::demand::Region& region,
                                OpenSkyAuth& opensky,
                                ltu::reliability::OpenSkyQuotaGuard& quota,
@@ -765,14 +772,15 @@ void fetch_demand_from_opensky(HttpClient& http, const Config& cfg,
                                std::mutex& opensky_mutex,
                                Stats& stats) {
     std::lock_guard<std::mutex> lock(opensky_mutex);
-    if (!opensky.enabled() || !ltu::demand::is_fresh(region, std::time(nullptr))) return;
+    if (!opensky.enabled() || !ltu::demand::is_fresh(region, std::time(nullptr)))
+        return DEMAND_SKIPPED;
     const std::time_t now = std::time(nullptr);
-    if (now < next_probe) return;
+    if (now < next_probe) return DEMAND_SKIPPED;
     int quota_wait = 0;
     if (!quota.reserve(now, quota_wait)) {
         next_probe = now + std::max(cfg.opensky_interval,
                                     quota_wait > 0 ? quota_wait : cfg.opensky_interval);
-        return;
+        return DEMAND_SKIPPED;
     }
     next_probe = now + cfg.opensky_interval;
     std::string body;
@@ -790,12 +798,12 @@ void fetch_demand_from_opensky(HttpClient& http, const Config& cfg,
             ++stats.push_ok;
             printf("[%s] Client-Bereich %s via OpenSky: %5zu KB -> Proxy OK\n",
                    now_str().c_str(), region.id.c_str(), body.size() / 1024);
-        } else {
-            ++stats.push_fail;
-            printf("[%s] Client-Bereich %s: OpenSky-Push fehlgeschlagen (Proxy HTTP %d, Win32 %lu)\n",
-                   now_str().c_str(), region.id.c_str(), proxy_status, proxy_error);
+            return DEMAND_PUSHED;
         }
-        return;
+        ++stats.push_fail;
+        printf("[%s] Client-Bereich %s: OpenSky-Push fehlgeschlagen (Proxy HTTP %d, Win32 %lu)\n",
+               now_str().c_str(), region.id.c_str(), proxy_status, proxy_error);
+        return DEMAND_PUSH_FAILED;
     }
     ++stats.fetch_fail;
     const int pause = status == 429
@@ -807,28 +815,109 @@ void fetch_demand_from_opensky(HttpClient& http, const Config& cfg,
     printf("[%s] Client-Bereich %s via OpenSky: Fetch fehlgeschlagen (HTTP %d, Win32 %lu), Retry in %d s\n",
            now_str().c_str(), region.id.c_str(), status, fetch_error,
            static_cast<int>(next_probe - now));
+    return DEMAND_SOURCE_FAILED;
+}
+
+DemandFetchResult fetch_demand_from_planetrack(HttpClient& http, const Config& cfg,
+                                               const ltu::demand::Region& region,
+                                               const ltu::planetrack::Auth& planetrack,
+                                               DemandProviderBackoff& backoff,
+                                               Stats& stats) {
+    const std::time_t now = std::time(nullptr);
+    if (!planetrack.enabled() || !g_running
+        || !ltu::demand::is_fresh(region, now)) return DEMAND_SKIPPED;
+    {
+        std::lock_guard<std::mutex> lock(backoff.mutex);
+        if (now < backoff.retry_at) return DEMAND_SKIPPED;
+    }
+
+    const std::string url = ltu::planetrack::regional_url(
+        region.lat, region.lon, region.radius_km);
+    std::string body;
+    int status = 0;
+    DWORD fetch_error = 0;
+    std::map<std::string, std::string> response_headers;
+    const std::string request_headers = "Accept: application/json\r\napi-auth: "
+                                      + planetrack.api_key() + "\r\n";
+    g_provider_gate.wait("planetrack", ltu::planetrack::MIN_REQUEST_INTERVAL_MS);
+    // A queued request must not outlive the client demand or enter a new cooldown.
+    if (!g_running || !ltu::demand::is_fresh(region, std::time(nullptr)))
+        return DEMAND_SKIPPED;
+    {
+        std::lock_guard<std::mutex> lock(backoff.mutex);
+        if (std::time(nullptr) < backoff.retry_at) return DEMAND_SKIPPED;
+    }
+
+    if (http.request(url, "GET", "", request_headers, body, status,
+                     &response_headers, &fetch_error)
+        && status >= 200 && status < 300) {
+        {
+            std::lock_guard<std::mutex> lock(backoff.mutex);
+            backoff.failures = 0;
+            backoff.retry_at = 0;
+        }
+        int proxy_status = 0;
+        DWORD proxy_error = 0;
+        if (push_body(http, cfg, region.id, region.lat, region.lon,
+                      region.radius_km, body, status, region.id, "demand", false,
+                      "planetrack", "adsb", 180, &proxy_status, &proxy_error)) {
+            ++stats.push_ok;
+            printf("[%s] Client-Bereich %s via PlaneTrack.ai: %5zu KB -> Proxy OK\n",
+                   now_str().c_str(), region.id.c_str(), body.size() / 1024);
+            return DEMAND_PUSHED;
+        }
+        ++stats.push_fail;
+        printf("[%s] Client-Bereich %s: PlaneTrack-Push fehlgeschlagen (Proxy HTTP %d, Win32 %lu)\n",
+               now_str().c_str(), region.id.c_str(), proxy_status, proxy_error);
+        return DEMAND_PUSH_FAILED;
+    }
+
+    ++stats.fetch_fail;
+    unsigned int failures = 1;
+    int pause = 0;
+    {
+        std::lock_guard<std::mutex> lock(backoff.mutex);
+        failures = ++backoff.failures;
+        pause = retry_delay_seconds(status, response_headers, failures);
+        backoff.retry_at = std::time(nullptr) + pause;
+    }
+    report_source_failure(http, cfg, region.id + "-planetrack", status,
+                          "demand", "planetrack", pause + 30);
+    printf("[%s] Client-Bereich %s via PlaneTrack.ai: Fetch fehlgeschlagen (HTTP %d, Win32 %lu), Retry in %d s\n",
+           now_str().c_str(), region.id.c_str(), status, fetch_error, pause);
+    return DEMAND_SOURCE_FAILED;
 }
 
 void collect_demand_region(HttpClient& http, const Config& cfg,
                            const ltu::demand::Region& region,
                            DemandProviderBackoff& adsblol,
                            DemandProviderBackoff& adsbfi,
+                           DemandProviderBackoff& planetrack_backoff,
                            OpenSkyAuth& opensky,
+                           const ltu::planetrack::Auth& planetrack,
                            ltu::reliability::OpenSkyQuotaGuard& opensky_quota,
                            std::time_t& next_opensky_probe,
                            std::mutex& opensky_mutex,
                            Stats& stats) {
-    DemandFetchResult result = fetch_demand_provider(
-        http, cfg, region, "adsb.lol", adsblol, stats);
-    if (result == DEMAND_PUSHED || result == DEMAND_PUSH_FAILED
-        || !g_running || !ltu::demand::is_fresh(region, std::time(nullptr))) return;
+    const std::vector<std::string>& order = ltu::adsb::regional_fallback_order();
+    for (std::vector<std::string>::const_iterator it = order.begin(); it != order.end(); ++it) {
+        DemandFetchResult result = DEMAND_SKIPPED;
+        if (*it == "adsb.lol") {
+            result = fetch_demand_provider(http, cfg, region, "adsb.lol", adsblol, stats);
+        } else if (*it == "adsb.fi") {
+            result = fetch_demand_provider(http, cfg, region, "adsb.fi", adsbfi, stats);
+        } else if (*it == "opensky") {
+            result = fetch_demand_from_opensky(http, cfg, region, opensky,
+                                               opensky_quota, next_opensky_probe,
+                                               opensky_mutex, stats);
+        } else if (*it == "planetrack") {
+            result = fetch_demand_from_planetrack(http, cfg, region, planetrack,
+                                                  planetrack_backoff, stats);
+        }
 
-    result = fetch_demand_provider(http, cfg, region, "adsb.fi", adsbfi, stats);
-    if (result == DEMAND_PUSHED || result == DEMAND_PUSH_FAILED
-        || !g_running || !ltu::demand::is_fresh(region, std::time(nullptr))) return;
-
-    fetch_demand_from_opensky(http, cfg, region, opensky, opensky_quota,
-                              next_opensky_probe, opensky_mutex, stats);
+        if (result == DEMAND_PUSHED || result == DEMAND_PUSH_FAILED
+            || !g_running || !ltu::demand::is_fresh(region, std::time(nullptr))) return;
+    }
 }
 
 void fetch_global_search_snapshot(HttpClient& http, const Config& cfg,
@@ -892,11 +981,16 @@ void fetch_global_search_snapshot(HttpClient& http, const Config& cfg,
 void run_demand(HttpClient& http, const Config& cfg, Stats& stats) {
     OpenSkyAuth opensky;
     const bool opensky_enabled = opensky.load_credentials(opensky_credentials_path(cfg));
+    ltu::planetrack::Auth planetrack;
+    const bool planetrack_enabled = planetrack.load_credentials(
+        planetrack_credentials_path(cfg));
     ltu::reliability::OpenSkyQuotaGuard opensky_quota(sibling_path("opensky_quota.txt"));
     std::mutex opensky_mutex;
     printf(" Nachfragegesteuert: Client-Bereiche plus explizit angeforderte globale OpenSky-Suche\n");
     printf(" OpenSky OAuth2: %s (Credentials bleiben ausschliesslich beim Collector)\n",
            opensky_enabled ? "lokal geladen" : "deaktiviert");
+    printf(" PlaneTrack.ai: %s (API-Key bleibt ausschliesslich beim Collector)\n",
+           planetrack_enabled ? "lokal geladen" : "deaktiviert");
     if (!opensky_enabled) {
         report_source_failure(http, cfg, "opensky-global", 0,
                               "global", "opensky",
@@ -1017,14 +1111,17 @@ void run_demand(HttpClient& http, const Config& cfg, Stats& stats) {
 
         DemandProviderBackoff& lol = provider_backoff["adsb.lol"];
         DemandProviderBackoff& fi = provider_backoff["adsb.fi"];
+        DemandProviderBackoff& planetrack_backoff = provider_backoff["planetrack"];
         std::vector<std::thread> workers;
         workers.reserve(batch.size());
         for (std::size_t i = 0; i < batch.size(); ++i) {
             const ltu::demand::Region region = batch[i];
-            workers.emplace_back([&http, &cfg, region, &lol, &fi, &opensky,
+            workers.emplace_back([&http, &cfg, region, &lol, &fi,
+                                  &planetrack_backoff, &opensky, &planetrack,
                                   &opensky_quota, &next_opensky_probe,
                                   &opensky_mutex, &stats]() {
-                collect_demand_region(http, cfg, region, lol, fi, opensky,
+                collect_demand_region(http, cfg, region, lol, fi,
+                                      planetrack_backoff, opensky, planetrack,
                                       opensky_quota, next_opensky_probe,
                                       opensky_mutex, stats);
             });

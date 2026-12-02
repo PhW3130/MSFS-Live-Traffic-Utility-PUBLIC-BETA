@@ -37,13 +37,14 @@ function iconHtml(ac, size, showLabel) {
   const ring = ac.emerg
     ? `<circle cx="50" cy="50" r="47" fill="none" stroke="${ac.color}" stroke-width="7"/>`
     : "";
-  const lbl = showLabel && ac.label
-    ? `<div class="lbl${ac.emerg ? " emerg" : ""}">${escapeHtml(ac.label)}</div>`
+  const labelText = ac.predicted ? `~ ${ac.label || ""}` : ac.label;
+  const lbl = showLabel && labelText
+    ? `<div class="lbl${ac.emerg ? " emerg" : ""}">${escapeHtml(labelText)}</div>`
     : "";
   return (
-    `<div class="ac${ac.selected ? " sel" : ""}" style="width:${size}px;height:${size}px">` +
+    `<div class="ac${ac.selected ? " sel" : ""}${ac.predicted ? " predicted" : ""}" style="width:${size}px;height:${size}px">` +
     lbl +
-    `<svg viewBox="0 0 100 100" style="transform:rotate(${(ac.hdg || 0).toFixed(0)}deg)">` +
+    `<svg viewBox="0 0 100 100">` +
     ring + inner +
     `</svg></div>`
   );
@@ -53,7 +54,158 @@ function escapeHtml(s) {
   return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-// ------------------------------------------------------------------
+const movingMarkers = new Set();
+const MOTION_SMOOTHING_MS = 1700;
+const REACQUIRE_SMOOTHING_MS = 2400;
+let motionFrame = null;
+
+function normalizeHeading(value) {
+  const heading = Number(value);
+  return Number.isFinite(heading) ? ((heading % 360) + 360) % 360 : 0;
+}
+
+function headingDelta(from, to) {
+  return ((normalizeHeading(to) - normalizeHeading(from) + 540) % 360) - 180;
+}
+
+function nearestLongitude(longitude, reference) {
+  const target = Number(longitude);
+  const current = Number(reference);
+  return Number.isFinite(current)
+    ? target + 360 * Math.round((current - target) / 360)
+    : target;
+}
+
+function applyMarkerHeading(entry) {
+  if (!entry.headingElement) {
+    const element = entry.marker && entry.marker.getElement();
+    entry.headingElement = element && element.querySelector(".ac svg");
+  }
+  if (entry.headingElement) {
+    entry.headingElement.style.transform = `rotate(${entry.displayHeading || 0}deg)`;
+  }
+}
+
+function animateMarkers(now) {
+  let active = false;
+  for (const entry of movingMarkers) {
+    const motion = entry.motion;
+    if (!motion || !map.hasLayer(entry.marker)) {
+      movingMarkers.delete(entry);
+      entry.motion = null;
+      continue;
+    }
+
+    const progress = Math.max(0, Math.min(1,
+      (now - motion.startedAt) / motion.duration));
+    const eased = progress * progress * (3 - 2 * progress);
+    const lat = motion.fromLat + (motion.toLat - motion.fromLat) * eased;
+    const lon = motion.fromLon + (motion.toLon - motion.fromLon) * eased;
+    entry.marker.setLatLng([lat, lon]);
+    entry.displayHeading = motion.fromHeading
+      + (motion.toHeading - motion.fromHeading) * eased;
+    applyMarkerHeading(entry);
+
+    if (progress >= 1) {
+      entry.marker.setLatLng([motion.toLat, motion.toLon]);
+      entry.displayHeading = normalizeHeading(motion.toHeading);
+      applyMarkerHeading(entry);
+      entry.motion = null;
+      movingMarkers.delete(entry);
+    } else {
+      active = true;
+    }
+  }
+  motionFrame = active ? window.requestAnimationFrame(animateMarkers) : null;
+}
+
+function scheduleMarkerAnimation() {
+  if (motionFrame === null) {
+    motionFrame = window.requestAnimationFrame(animateMarkers);
+  }
+}
+
+function animateAircraftMarker(entry, ac) {
+  const current = entry.marker.getLatLng();
+  const targetLat = Number(ac.lat);
+  const rawTargetLon = Number(ac.lon);
+  if (!Number.isFinite(targetLat) || !Number.isFinite(rawTargetLon)) return;
+  const targetLon = nearestLongitude(rawTargetLon, current.lng);
+  const targetHeading = normalizeHeading(ac.hdg);
+  const currentHeading = Number.isFinite(entry.displayHeading)
+    ? entry.displayHeading : targetHeading;
+  const previous = entry.motion;
+
+  if (previous
+      && Math.abs(previous.toLat - targetLat) < 1e-8
+      && Math.abs(previous.toLon - targetLon) < 1e-8
+      && Math.abs(headingDelta(previous.toHeading, targetHeading)) < 0.05) {
+    entry.predicted = !!ac.predicted;
+    return;
+  }
+
+  const headingChange = headingDelta(currentHeading, targetHeading);
+  const positionUnchanged = Math.abs(current.lat - targetLat) < 1e-8
+    && Math.abs(current.lng - targetLon) < 1e-8;
+  if (positionUnchanged && Math.abs(headingChange) < 0.05) {
+    if (previous) {
+      entry.motion = null;
+      movingMarkers.delete(entry);
+    }
+    entry.marker.setLatLng([targetLat, targetLon]);
+    entry.displayHeading = normalizeHeading(currentHeading + headingChange);
+    applyMarkerHeading(entry);
+    entry.predicted = !!ac.predicted;
+    return;
+  }
+
+  const reacquiring = entry.predicted && !ac.predicted;
+  entry.motion = {
+    fromLat: current.lat,
+    fromLon: current.lng,
+    toLat: targetLat,
+    toLon: targetLon,
+    fromHeading: currentHeading,
+    toHeading: currentHeading + headingChange,
+    startedAt: window.performance.now(),
+    duration: reacquiring ? REACQUIRE_SMOOTHING_MS : MOTION_SMOOTHING_MS,
+  };
+  entry.predicted = !!ac.predicted;
+  movingMarkers.add(entry);
+  scheduleMarkerAnimation();
+}
+
+function clearPredictionTimer(entry) {
+  if (entry.predictionTimer !== null && entry.predictionTimer !== undefined) {
+    window.clearTimeout(entry.predictionTimer);
+    entry.predictionTimer = null;
+  }
+}
+
+function expirePredictedMarker(entry) {
+  if (!entry.predicted || markers.get(entry.call) !== entry) return;
+  entry.predictionTimer = null;
+  entry.motion = null;
+  movingMarkers.delete(entry);
+  map.removeLayer(entry.marker);
+  markers.delete(entry.call);
+}
+
+function updatePredictionExpiry(entry, ac) {
+  clearPredictionTimer(entry);
+  if (!ac.predicted) return;
+  if (ac.prediction_remaining_sec == null) return;
+  const remaining = Number(ac.prediction_remaining_sec);
+  if (!Number.isFinite(remaining)) return;
+  if (remaining <= 0) {
+    expirePredictedMarker(entry);
+    return;
+  }
+  entry.predictionTimer = window.setTimeout(
+    () => expirePredictedMarker(entry), remaining * 1000,
+  );
+}
+
 const settings = {
   tile_url: "https://a.tile.openstreetmap.org/{z}/{x}/{y}.png",
   tile_attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
@@ -64,6 +216,7 @@ const settings = {
   selected_size: 34,
   label_color: "#f2f4fa",
   accent: "#4da3ff",
+  emergency_color: "#ff5252",
 };
 
 const ADSB_ATTRIBUTION =
@@ -230,7 +383,8 @@ window.ltuBridgeReady = false;
 
 installTileLayer(settings.tile_url, settings.max_zoom, mapAttribution());
 
-const markers = new Map();      // call -> {marker, html}
+const markers = new Map();      // callsign -> {marker, html, motion}
+const gateMarkers = new Map();  // GateSync key -> Leaflet circle marker
 const trailGroup = L.layerGroup().addTo(map);
 let trailPoints = [];
 const routeGroup = L.layerGroup().addTo(map);
@@ -259,12 +413,61 @@ function ownIcon(o) {
   });
 }
 
+function gateTooltip(gate) {
+  const name = gate.name || gate.id || gate.icao || "Gate";
+  const status = String(gate.status || "").toUpperCase();
+  return [gate.icao, name, status].filter(Boolean).join(" · ");
+}
+
+function renderGateMarkers(gates) {
+  const visible = new Set();
+  for (const gate of Array.isArray(gates) ? gates : []) {
+    const lat = Number(gate.lat);
+    const lon = Number(gate.lon);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)
+        || lat < -90 || lat > 90 || lon < -180 || lon > 180) continue;
+
+    const key = String(gate.key || `${gate.icao || ""}:${gate.id || `${lat},${lon}`}`);
+    const label = gateTooltip(gate);
+    visible.add(key);
+    const entry = gateMarkers.get(key);
+    if (!entry) {
+      const marker = L.circleMarker([lat, lon], {
+        radius: 7,
+        color: "#bbf7d0",
+        weight: 2,
+        opacity: 1,
+        fillColor: "#22c55e",
+        fillOpacity: 0.95,
+        bubblingMouseEvents: false,
+      }).addTo(map);
+      marker.bindTooltip(escapeHtml(label), {
+        direction: "top", sticky: true, className: "gate-tooltip",
+      });
+      gateMarkers.set(key, { marker, label });
+    } else {
+      entry.marker.setLatLng([lat, lon]);
+      if (entry.label !== label) {
+        entry.marker.setTooltipContent(escapeHtml(label));
+        entry.label = label;
+      }
+    }
+  }
+
+  for (const [key, entry] of gateMarkers) {
+    if (visible.has(key)) continue;
+    map.removeLayer(entry.marker);
+    gateMarkers.delete(key);
+  }
+}
+
 let bridge = null;
 
 function applySettings(s) {
   Object.assign(settings, s || {});
   document.documentElement.style.setProperty("--label-color", settings.label_color);
   document.documentElement.style.setProperty("--accent", settings.accent);
+  document.documentElement.style.setProperty("--emergency-color", settings.emergency_color);
   if (s && s.tile_url) {
     tileStats.fallback_used = false;
     tileStats.fallback_reason = null;
@@ -283,9 +486,14 @@ function applySettings(s) {
 function renderState(st) {
   if (!st) return;
 
-  // --- Marker ---
+  renderGateMarkers(st.gates);
+
+  // Marker
   const seen = new Set();
   for (const ac of st.aircraft) {
+    const predictionRemaining = Number(ac.prediction_remaining_sec);
+    if (ac.predicted && ac.prediction_remaining_sec != null
+        && Number.isFinite(predictionRemaining) && predictionRemaining <= 0) continue;
     seen.add(ac.call);
     const size = ac.selected ? settings.selected_size : settings.icon_size;
     const html = iconHtml(ac, size, st.labels);
@@ -299,9 +507,15 @@ function renderState(st) {
       });
       const marker = L.marker([ac.lat, ac.lon], { icon, interactive: true }).addTo(map);
       marker.on("click", () => bridge && bridge.aircraftClicked(ac.call));
-      markers.set(ac.call, { marker, html, size });
+      const markerEntry = {
+        call: ac.call, marker, html, size,
+        displayHeading: normalizeHeading(ac.hdg),
+        predicted: !!ac.predicted, motion: null, predictionTimer: null,
+      };
+      markers.set(ac.call, markerEntry);
+      applyMarkerHeading(markerEntry);
+      updatePredictionExpiry(markerEntry, ac);
     } else {
-      entry.marker.setLatLng([ac.lat, ac.lon]);
       if (entry.html !== html || entry.size !== size) {
         entry.marker.setIcon(L.divIcon({
           html: html,
@@ -311,17 +525,24 @@ function renderState(st) {
         }));
         entry.html = html;
         entry.size = size;
+        entry.headingElement = null;
+        applyMarkerHeading(entry);
       }
+      animateAircraftMarker(entry, ac);
+      updatePredictionExpiry(entry, ac);
     }
   }
   for (const [call, entry] of markers) {
     if (!seen.has(call)) {
+      clearPredictionTimer(entry);
+      entry.motion = null;
+      movingMarkers.delete(entry);
       map.removeLayer(entry.marker);
       markers.delete(call);
     }
   }
 
-  // --- Spuren aller Flugzeuge (Toggle "Spuren") ---
+  // Spuren aller Flugzeuge (Toggle "Spuren")
   const trails = st.trails || {};
   const colorBy = {};
   for (const ac of st.aircraft) colorBy[ac.call] = ac.color;
@@ -346,7 +567,7 @@ function renderState(st) {
     }
   }
 
-  // --- Eigenes Flugzeug (MSFS/TCAS) ---
+  // Eigenes Flugzeug (MSFS/TCAS)
   if (st.own && st.own.valid) {
     const key = [st.own.lat, st.own.lon, st.own.hdg].join(",");
     if (!ownMarker) {
@@ -367,7 +588,7 @@ function renderState(st) {
     ownKey = "";
   }
 
-  // --- Trail (inkrementell) ---
+  // Trail (inkrementell)
   const incoming = st.trail || [];
   const sameHead = trailPoints.length && incoming.length &&
     trailPoints[0][0] === incoming[0][0] && trailPoints[0][1] === incoming[0][1];
@@ -383,7 +604,7 @@ function renderState(st) {
   }
   trailPoints = incoming;
 
-  // --- Route ---
+  // Route
   const key = st.route ? JSON.stringify([st.route.origin_icao, st.route.dest_icao]) : "";
   if (key !== routeKey) {
     routeKey = key;
@@ -409,7 +630,7 @@ function renderState(st) {
     }
   }
 
-  // --- Status-Overlay: welcher Teil funktioniert / ist down ---
+  // Status-Overlay: welcher Teil funktioniert / ist down
   const net = document.getElementById("netstatus");
   if (net) {
     const s = st.status || {};
@@ -434,8 +655,15 @@ function renderState(st) {
     net.innerHTML = parts.join("");
   }
 
-  // --- Kamera ---
-  if (st.center) map.panTo(st.center, { animate: false });
+  // Kamera
+  if (st.center) {
+    const targetCenter = L.latLng(st.center[0], st.center[1]);
+    if (map.getCenter().distanceTo(targetCenter) > 2) {
+      map.panTo(targetCenter, {
+        animate: true, duration: MOTION_SMOOTHING_MS / 1000,
+      });
+    }
+  }
   if (st.zoom_cmd) map.setZoom(Math.max(3, Math.min(21, map.getZoom() + st.zoom_cmd)));
 }
 
@@ -452,7 +680,6 @@ map.on("contextmenu", (e) => {
   if (bridge) bridge.mapContextMenu(e.latlng.lat, e.latlng.lng);
 });
 
-// ------------------------------------------------------------------
 function retryOrReportQtBridge(attempt, reason) {
   if (attempt < 3) {
     window.setTimeout(() => connectQtBridge(attempt + 1), 250);

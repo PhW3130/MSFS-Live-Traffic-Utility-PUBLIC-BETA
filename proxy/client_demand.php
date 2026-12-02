@@ -263,41 +263,72 @@ function ltu_public_region_meta($id, $region) {
     if (!$is_demand) return $region;
     $public = array('demand_driven' => true, 'mode' => 'demand');
     foreach (array('t', 'count', 'source', 'source_max_age', 'hist_t', 'hist') as $key) {
-        if (array_key_exists($key, $region)) $public[$key] = $region[$key];
+        if (!array_key_exists($key, $region)) continue;
+        if ($key === 'source' && !ltu_source_name_is_valid($region[$key])) continue;
+        $public[$key] = $region[$key];
     }
     return $public;
 }
 
-/** Hides dictionary-testable, location-derived demand IDs from public APIs. */
+/** Collector source identifiers accepted by the push/status API. */
+function ltu_source_name_is_valid($source) {
+    return is_scalar($source)
+        && in_array((string)$source,
+                    array('adsb.lol', 'adsb.fi', 'opensky', 'planetrack'), true);
+}
+
+/** Hides demand geometry and limits public source status to non-secret fields. */
 function ltu_public_source_status($source_status) {
     if (!is_array($source_status)) return array();
     $public = array();
     foreach ($source_status as $id => $entry) {
+        if (!is_array($entry)) continue;
         // Hide statuses left by the retired ADSB.lol global feed/tile raster.
         if (strpos((string)$id, 'global-fallback') === 0
-            || (is_array($entry) && isset($entry['mode'])
-                && $entry['mode'] === 'global-fallback')
-            || ((string)$id === 'global' && is_array($entry)
-                && isset($entry['source'], $entry['mode'])
+            || (isset($entry['mode']) && $entry['mode'] === 'global-fallback')
+            || ((string)$id === 'global' && isset($entry['source'], $entry['mode'])
                 && $entry['source'] === 'adsb.lol' && $entry['mode'] === 'global')) {
             continue;
         }
-        $is_demand = preg_match('/^D[A-F0-9]{12}(?:-(?:adsb-lol|adsb-fi|opensky))?$/D',
+
+        // Never pass collector credentials, arbitrary error text, or unknown
+        // metadata through the unauthenticated health/status endpoints.
+        $safe = array();
+        $safe['source'] = ltu_source_name_is_valid(
+            isset($entry['source']) ? $entry['source'] : null
+        ) ? (string)$entry['source'] : 'adsb.lol';
+        if (array_key_exists('ok', $entry)) $safe['ok'] = (bool)$entry['ok'];
+        if (isset($entry['http']) && is_numeric($entry['http']))
+            $safe['http'] = min(599, max(0, intval($entry['http'])));
+        if (isset($entry['t']) && is_numeric($entry['t'])) $safe['t'] = intval($entry['t']);
+        if (isset($entry['mode']) && is_scalar($entry['mode'])
+            && in_array((string)$entry['mode'], array('global', 'regional', 'demand'), true)) {
+            $safe['mode'] = (string)$entry['mode'];
+        }
+        if (isset($entry['max_age']) && is_numeric($entry['max_age'])
+            && intval($entry['max_age']) > 0) {
+            $safe['max_age'] = min(86400, max(5, intval($entry['max_age'])));
+        }
+
+        $is_demand = preg_match('/^D[A-F0-9]{12}(?:-(?:adsb-lol|adsb-fi|opensky|planetrack))?$/D',
                                 (string)$id)
-                  || (is_array($entry) && isset($entry['mode'])
-                      && $entry['mode'] === 'demand');
+                  || (isset($entry['mode']) && $entry['mode'] === 'demand');
         if (!$is_demand) {
-            $public[$id] = $entry;
+            // Also prevent a malformed collector region label from becoming a
+            // credential side channel in the public JSON object key.
+            $public_id = (string)$id;
+            if (!in_array($public_id, array('global', 'opensky-global'), true)
+                && preg_match('/^R[0-9]{2,}$/D', $public_id) !== 1) {
+                $public_id = 'collector-source';
+            }
+            $public[$public_id] = $safe;
             continue;
         }
-        $source = is_array($entry) && isset($entry['source'])
-                && in_array($entry['source'], array('adsb.lol', 'adsb.fi', 'opensky'), true)
-                ? $entry['source'] : 'adsb.lol';
-        $public_id = 'client-demand-' . $source;
+        $public_id = 'client-demand-' . $safe['source'];
         if (!isset($public[$public_id])
-            || (is_array($entry) && intval(isset($entry['t']) ? $entry['t'] : 0)
-                > intval(isset($public[$public_id]['t']) ? $public[$public_id]['t'] : 0))) {
-            $public[$public_id] = $entry;
+            || intval(isset($safe['t']) ? $safe['t'] : 0)
+                > intval(isset($public[$public_id]['t']) ? $public[$public_id]['t'] : 0)) {
+            $public[$public_id] = $safe;
         }
     }
     return $public;

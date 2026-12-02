@@ -6,6 +6,8 @@
 
 **Sprachen und Dokumentation:** [English](README.md) · [Vollständige Projektdokumentation (PDF)](Dokumentation/Projekt-Dokumentation.pdf)
 
+> **Öffentliche Beta.** Verhalten, Datenquellen und Oberfläche können sich noch ändern. Bekannte Grenzen und Fehlersuche stehen in der [Beta-Anleitung](BETA_Anleitung.txt).
+
 Eine Echtzeitkarte für ADS-B-Verkehr mit optionaler KI-Verkehrsinjektion in Microsoft Flight Simulator über SimConnect. Fertig konfigurierte Clients verwenden standardmäßig den zentralen Community-Proxy mit automatischem Peer-Mesh-Failover. Endanwender müssen keinen eigenen Proxy einrichten.
 
 ![GUI-Vorschau](docs/gui_preview.svg)
@@ -45,7 +47,9 @@ Standardmäßig bezieht jeder Client den Verkehr über den zentralen Community-P
 - Die Karte funktioniert auch ohne MSFS oder SimConnect. Die KI-Injektion startet standardmäßig automatisch, sobald ein Simulator erkannt wird; sie lässt sich unabhängig von der Verkehrskarte ein- und ausschalten.
 - SimConnect liefert die Spielerposition für Folgen und TCAS. Das eigene Flugzeug erscheint auf der Karte; TCAS zentriert die Ansicht auf den Spieler und zeigt für ausgewählten Verkehr relative Peilung/Uhrposition, Entfernung, Höhendifferenz und Steig-/Sinktrend.
 - Experimentelle KI-Verkehrsinjektion ordnet Live-Flügen kompatible lokale Flugzeugmodelle zu. FSLTL-Basismodelle werden empfohlen, sind aber nicht enthalten; Injektion und Modellzuordnung werden weiterentwickelt.
+- Für die Höhenmeldung im Cockpit-TCAS setzt LTU `TRANSPONDER STATE:1` bei Live-KI-Verkehr einschließlich geparkter Abflüge auf ALT/Mode C; ein abgelehnter Schreibzugriff wird bei bewegtem Verkehr erneut versucht und die Einstellung während des Flugs alle 30 Sekunden bekräftigt. Die tatsächliche Anzeige muss mit dem jeweiligen MSFS-Flugzeug geprüft werden.
 - Am Boden erzeugte Parkflugzeuge sind künstliche lokale Szenerie und keine Live-Flüge. Das Auffüllen ist bestmöglich: Es endet, wenn SimConnect eine Spawn-Anfrage ablehnt oder die Sicherheitsgrenze erreicht ist. Eine Ablehnung beweist nicht, dass alle Parkpositionen belegt sind.
+- GateSync wird ausschließlich lesend aus `%LOCALAPPDATA%\FlightMesh\GateSync\gates.json` geladen (alternativ über `FLIGHTMESH_GATESYNC_PATH`). Aktive, nicht abgelaufene `reserved`- und `occupied`-Gates erscheinen als grüne Kartenmarker und werden beim Parken freigehalten. Flugzeug-Füller pausieren an betroffenen Flughäfen; Live-Abflüge werden dort an ihrer ADS-B-Position statt über eine beliebige MSFS-Parkposition erzeugt. Liegt diese Position innerhalb von 75 m eines geschützten Gates, wird der LTU-Spawn ausgelassen. LTU legt die GateSync-Datei oder ihren Ordner niemals an und verändert sie nicht.
 - Standardmäßig maximal 50 Parkflugzeuge; als Standardmodell wird ein installiertes A20N-Modell verwendet. Erkennung des Community-Ordners und die ältere `aircraft.cfg`-Titelzuordnung werden weiter unten beschrieben.
 
 ### Ausfallsicherheit, Mesh und Bedienbarkeit
@@ -89,6 +93,7 @@ Für einen eigenständigen Windows-Build auf einem anderen PC (Python ist auf de
 - Mit `+` und `-` zoomen. Ein Rechtsklick auf die Karte wählt das nächstgelegene Flugzeug aus.
 - Die Suche filtert Karte und Tabelle während der Eingabe. `Enter` wählt den ersten Treffer aus und springt dorthin. Die Werkzeugleiste bietet außerdem Airline-/Typfilter, Spuren aller Flugzeuge, **TCAS (MSFS)**, Notfallmeldungen und CSV-Export.
 - Bei erkannter MSFS-Verbindung **MSFS AI traffic** ein- oder ausschalten, ohne die Live-Karte anzuhalten. Startet die Anwendung vor MSFS, wird die SimConnect-Verbindung automatisch erneut geprüft.
+- **Clear all & restart** leert die Traffic-Anzeige dieses PCs samt LTU-injizierter MSFS-KI und startet beides neu. Flugzeuge lassen sich anhand ihrer ICAO-Hex-Kennung lokal dauerhaft von der MSFS-Injektion ausschließen oder wieder zulassen; globale Ausnahmen aus der Admin-Konsole gelten zusätzlich für verbundene Desktop-Apps.
 - Unter **Settings** Kartenstil, Darstellung, Filter, Netzwerk und Simulatoroptionen einstellen. Änderungen werden soweit möglich sofort übernommen; ein Wechsel des Community-Ordners oder der SimConnect-DLL erfordert einen Neustart.
 
 Die Anwendung durchsucht `UserCfg.opt`-Dateien nach MSFS-Community-Ordnern. Werden mehrere Installationen gefunden, kann eine ausgewählt werden; ohne Treffer lässt sich der Community- oder übergeordnete Packages-Ordner manuell wählen. `aircraft.cfg`-Titel des ausgewählten Ordners werden für die KI-Modellzuordnung indiziert. Die aktuelle FSLTL/VMR-Zuordnung verwendet ältere Flugzeugtitel; die modulare Livery-Auswahl von MSFS 2024 ist noch nicht implementiert.
@@ -117,29 +122,34 @@ Der vollständige Stack – Qt-Desktopclient, PHP-Webrelay und C++-Collector –
 | `main.py` | PySide6-Hauptfenster, Werkzeugleiste, Flugzeugtabelle, Detailbereich, QWebEngineView und Qt-Bridge. |
 | `settings_dialog.py` | Mehrseitiger Einstellungsdialog; `MainWindow` übernimmt und speichert Einstellungen. |
 | `traffic_core.py` | UI-unabhängige ADS-B-Logik: Abfragen, Filter, Suche, Auswahl, Spuren, Routen und Zustands-Snapshots. |
-| `msfs_ai.py` | SimConnect-Spielerposition, Flugzeug-Spawns, Parkflugzeuge und KI-Verkehrs-Thread. |
+| `msfs_ai.py` | SimConnect-Spielerposition, Flugzeug-Spawns, Parkflugzeuge, Ankunfts-Taxiway und KI-Verkehrs-Thread. |
+| `msfs_scenery.py` | Lokale MSFS-BGL-Flugplatzlayouts und Taxiway-Suche für gelandete Ankünfte. |
+| `aircraft_controls.py` | Abruf globaler Proxy-Ausnahmen und Clear/Restart-Befehle. |
 | `startup_splash.py` | Animierter Startbildschirm und Anzeige der Ladestufen. |
 | `aircraft_config.py` | Erkennung des MSFS-Community-Ordners und Katalog der `aircraft.cfg`-Titel. |
 | `gui_web/` | Leaflet-Karte, Flugzeug-SVGs und JavaScript-Oberfläche in QtWebEngine. |
 | `model_map.py`, `modelmap.txt` | Flugzeug-zu-Modell-Zuordnungsregeln und Titelkatalog. |
 | `routes.py` | adsbdb-Routenabfrage und Flugplatznähe-Hilfsfunktionen. |
 | `peer_net.py` | Client-Heartbeat, serverseitig gewähltes Peer-Relay, Failover und Mesh-Status. |
-| `proxy/` | Optionaler PHP-Relay (`index.php`, `client_demand.php`, `aircraft_tracks.php`) und C++-Collector (`ltu_collector.cpp`). |
+| `proxy/` | Optionaler PHP-Relay (`index.php`, `client_demand.php`, `aircraft_tracks.php`, `admin_controls.php`) und C++-Collector (`ltu_collector.cpp`). |
 
 Python übergibt Kartenstatus über Qt-Signale (`stateUpdated`, `settingsUpdated`) an JavaScript. JavaScript ruft Python-Slots am `bridge`-Objekt auf (`aircraftClicked`, `mapContextMenu`, `mapMoved`, `uiReady`).
 
 ## Tests
 
-Die Headless-Tests benötigen weder Display noch laufenden Simulator oder Qt-Bibliotheken. Bei Bedarf zusätzlich zu `requirements.txt` `pytest` und `requests` installieren.
+Die Headless-Tests benötigen weder Display noch laufenden Simulator oder Qt-Bibliotheken. Bei Bedarf zusätzlich zu `requirements.txt` `pytest` und `requests` installieren. In Windows-Konsolen mit alter Codepage `PYTHONIOENCODING=utf-8` setzen, damit die Tests ihre Unicode-Ausgabe schreiben können.
 
 ```bash
-python -m py_compile main.py settings_dialog.py startup_splash.py aircraft_config.py traffic_core.py routes.py msfs_ai.py model_map.py peer_net.py
+python -m py_compile main.py settings_dialog.py startup_splash.py aircraft_config.py aircraft_controls.py app_logging.py gate_sync.py traffic_core.py routes.py msfs_ai.py msfs_scenery.py model_map.py peer_net.py
 python tests/test_traffic_core.py
 python tests/test_aircraft_history.py
+python tests/test_app_logging.py
+python tests/test_gate_sync.py
 python tests/test_peer_net.py
 python tests/test_msfs_ai.py
+python tests/test_msfs_scenery.py
 python tests/mock_qt_test.py
-python -m pytest -q tests/test_aircraft_config.py tests/test_model_map.py
+python -m pytest -q tests/test_aircraft_controls.py tests/test_traffic_engine_controls.py tests/test_aircraft_config.py tests/test_model_map.py tests/test_traffic_core_units.py tests/test_traffic_motion.py
 ```
 
 C++-Hilfstests mit einem C++11-Compiler bauen und ausführen:
@@ -153,10 +163,11 @@ done
 PHP-Syntaxprüfungen und Proxy-Tests mit PHP 8.2 oder neuer ausführen:
 
 ```bash
-for file in proxy/index.php proxy/client_demand.php proxy/aircraft_tracks.php; do php -l "$file"; done
+for file in proxy/index.php proxy/client_demand.php proxy/aircraft_tracks.php proxy/admin_controls.php; do php -l "$file"; done
 php tests/test_client_demand.php
 php tests/test_opensky_proxy.php
 php tests/test_aircraft_tracks.php
+php tests/test_admin_controls.php
 ```
 
 GitHub Actions führt Python-, PHP-, C++- und Qt-Wiring-Tests bei Pushes und Pull Requests aus. Der Windows-Distributionsworkflow prüft zusätzlich den Collector-Build.

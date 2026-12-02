@@ -2,6 +2,8 @@
 
 **Documentation:** [Deutsch](readme.de.md) · [Complete project documentation (PDF)](Dokumentation/Projekt-Dokumentation.pdf)
 
+> **Public Beta.** Behavior, data sources, and the interface may still change. Known limitations and troubleshooting are covered in the [beta guide](BETA_Anleitung.txt) (German).
+
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
 [![PySide6](https://img.shields.io/badge/GUI-PySide6-green)](https://doc.qt.io/qtforpython-6/)
 [![AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-orange)](LICENSE)
@@ -45,7 +47,9 @@ By default, every client requests traffic through the central Community Proxy, r
 - The map starts and remains usable without MSFS or SimConnect. AI injection starts automatically when a simulator is detected by default, can be toggled independently from the traffic display, and runs alongside the map.
 - SimConnect reports the player's position for follow and TCAS mode; the own aircraft is shown on the map, which TCAS centers on the player. For selected traffic it shows relative bearing/clock position, distance, altitude difference, and climb/descent trend.
 - Experimental AI traffic injection matches live traffic to compatible local aircraft models. FSLTL base models are recommended but are not included; AI injection and model matching are still evolving.
+- Live AI aircraft, including parked departures, are set to ALT/Mode C through `TRANSPONDER STATE:1` for cockpit TCAS altitude reporting. If SimConnect rejects the write, LTU retries while the aircraft is moving and reasserts the setting every 30 seconds in flight; actual display still needs verification in the specific MSFS aircraft.
 - On-ground parked-aircraft fillers are synthetic local scenery, not live flights. They are best-effort and stop when SimConnect rejects a spawn or the configured safety cap is reached; a rejected request does not prove every stand is occupied.
+- GateSync is read-only at `%LOCALAPPDATA%\FlightMesh\GateSync\gates.json` (override with `FLIGHTMESH_GATESYNC_PATH`). Active, unexpired `reserved` and `occupied` gates are shown as green map markers and kept clear of LTU parking spawns. Fillers pause at affected airports; live departures use their ADS-B coordinates instead of an arbitrary MSFS stand, and are skipped within 75 m of a protected gate. LTU never creates or modifies the GateSync file or directory.
 - The default parked-filler cap is 50 aircraft and the default model is an installed A20N title. Simulator discovery and legacy `aircraft.cfg` title matching are described below.
 
 ### Resilience, Mesh, and Usability
@@ -89,6 +93,7 @@ To build a standalone Windows application for another PC (no Python is needed on
 - Use `+` and `-` to zoom. Right-click the map to select the nearest aircraft.
 - Search filters the map and table as you type; press `Enter` to select and jump to the first match. The toolbar also includes airline/type filters, all-aircraft trails, **TCAS (MSFS)**, emergency alerts, and CSV export.
 - When MSFS is detected, toggle **MSFS AI traffic** without stopping the live map. If the app starts before MSFS, the SimConnect connection probe retries automatically.
+- **Clear all & restart** clears this PC's live-traffic display and LTU-injected MSFS AI, then restarts both. Exclude or restore an aircraft by ICAO hex; local exclusions persist in QSettings and only affect MSFS injection, while global admin exclusions apply to connected desktops.
 - Open **Settings** for map style, appearance, filters, network, and simulator options. Changes apply immediately where possible; changing the Community folder or SimConnect DLL requires an app restart.
 
 The app scans simulator `UserCfg.opt` files for MSFS Community folders. If multiple installations are found, it prompts for one; if none is detected, it offers a folder browser for the Community or parent Packages directory. Aircraft titles are indexed from the selected Community folder's `aircraft.cfg` files for AI model matching. The current FSLTL/VMR title matcher uses legacy aircraft titles; MSFS 2024 modular livery selection is not implemented yet.
@@ -117,29 +122,34 @@ The complete stack—Qt desktop client, PHP web relay, and C++ collector—is op
 | `main.py` | PySide6 main window, toolbar, aircraft table, detail panel, QWebEngineView, and Qt bridge. |
 | `settings_dialog.py` | Tabbed settings UI; `MainWindow` applies and persists preferences. |
 | `traffic_core.py` | UI-independent traffic engine: ADS-B polling, filters, search, selection, trails, routes, and state snapshots. |
-| `msfs_ai.py` | SimConnect position updates, aircraft spawning, parked fillers, and the AI traffic loop. |
+| `msfs_ai.py` | SimConnect position updates, aircraft spawning, parked fillers, arrival taxiway handling, and the AI traffic loop. |
+| `msfs_scenery.py` | Local MSFS BGL airport layouts and nearest taxiway lookup for landed arrivals. |
+| `aircraft_controls.py` | Read-only synchronization of global proxy exclusions and clear/restart commands. |
 | `startup_splash.py` | Animated startup screen and loading-stage indicator. |
 | `aircraft_config.py` | MSFS Community-folder discovery and `aircraft.cfg` title catalog. |
 | `gui_web/` | Leaflet map, aircraft SVGs, and JavaScript frontend loaded inside QtWebEngine. |
 | `model_map.py`, `modelmap.txt` | Aircraft-to-model matching rules and title catalog. |
 | `routes.py` | adsbdb route lookup and airport-proximity helpers. |
 | `peer_net.py` | Client heartbeat, server-elected peer relay, failover, and mesh status. |
-| `proxy/` | Optional self-hosted PHP relay (`index.php`, `client_demand.php`, `aircraft_tracks.php`) and C++ collector (`ltu_collector.cpp`). |
+| `proxy/` | Optional self-hosted PHP relay (`index.php`, `client_demand.php`, `aircraft_tracks.php`, `admin_controls.php`) and C++ collector (`ltu_collector.cpp`). |
 
 Python sends map state to JavaScript through Qt signals (`stateUpdated`, `settingsUpdated`). JavaScript calls Python Qt slots on the `bridge` object (`aircraftClicked`, `mapContextMenu`, `mapMoved`, `uiReady`).
 
 ## Testing
 
-The headless tests do not require a display, a live simulator, or Qt libraries. Install `pytest` and `requests` in addition to `requirements.txt` where needed.
+The headless tests do not require a display, a live simulator, or Qt libraries. Install `pytest` and `requests` in addition to `requirements.txt` where needed. On Windows consoles with a legacy code page, set `PYTHONIOENCODING=utf-8` so the tests can print their Unicode output.
 
 ```bash
-python -m py_compile main.py settings_dialog.py startup_splash.py aircraft_config.py traffic_core.py routes.py msfs_ai.py model_map.py peer_net.py
+python -m py_compile main.py settings_dialog.py startup_splash.py aircraft_config.py aircraft_controls.py app_logging.py gate_sync.py traffic_core.py routes.py msfs_ai.py msfs_scenery.py model_map.py peer_net.py
 python tests/test_traffic_core.py
 python tests/test_aircraft_history.py
+python tests/test_app_logging.py
+python tests/test_gate_sync.py
 python tests/test_peer_net.py
 python tests/test_msfs_ai.py
+python tests/test_msfs_scenery.py
 python tests/mock_qt_test.py
-python -m pytest -q tests/test_aircraft_config.py tests/test_model_map.py
+python -m pytest -q tests/test_aircraft_controls.py tests/test_traffic_engine_controls.py tests/test_aircraft_config.py tests/test_model_map.py tests/test_traffic_core_units.py tests/test_traffic_motion.py
 ```
 
 Compile and run the C++ helper tests with a C++11 compiler:
@@ -153,10 +163,11 @@ done
 Run the PHP syntax checks and proxy tests with PHP 8.2 or newer:
 
 ```bash
-for file in proxy/index.php proxy/client_demand.php proxy/aircraft_tracks.php; do php -l "$file"; done
+for file in proxy/index.php proxy/client_demand.php proxy/aircraft_tracks.php proxy/admin_controls.php; do php -l "$file"; done
 php tests/test_client_demand.php
 php tests/test_opensky_proxy.php
 php tests/test_aircraft_tracks.php
+php tests/test_admin_controls.php
 ```
 
 GitHub Actions runs the Python, PHP, C++, and Qt-wiring checks on pushes and pull requests. The Windows distribution workflow also validates the collector build.

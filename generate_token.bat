@@ -6,7 +6,11 @@ cd /d "%~dp0"
 set "QUIET="
 if /i "%~1"=="/quiet" set "QUIET=1"
 
-if exist "token.txt" (
+rem Vorhandenes Token im Projektstamm oder im Ordner "DO NOT UPLOAD" ersetzen.
+set "TOKEN_FILE=%~dp0token.txt"
+if not exist "%TOKEN_FILE%" if exist "%~dp0DO NOT UPLOAD\token.txt" set "TOKEN_FILE=%~dp0DO NOT UPLOAD\token.txt"
+
+if exist "%TOKEN_FILE%" (
     if defined QUIET (
         echo FEHLER: Im stillen Modus wird ein vorhandenes token.txt nicht ueberschrieben.
         exit /b 1
@@ -20,7 +24,7 @@ if exist "token.txt" (
     )
 )
 
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\generate_token.ps1" -OutputPath "%~dp0token.txt" -Force
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\generate_token.ps1" -OutputPath "%TOKEN_FILE%" -Force
 if errorlevel 1 goto :failed
 
 if defined QUIET exit /b 0

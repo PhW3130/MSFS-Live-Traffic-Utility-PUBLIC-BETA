@@ -11,15 +11,19 @@ try {
     $phpPath = Join-Path $reaPath 'php\index.php'
     $demandModulePath = Join-Path $reaPath 'php\client_demand.php'
     $tracksModulePath = Join-Path $reaPath 'php\aircraft_tracks.php'
+    $adminControlsModulePath = Join-Path $reaPath 'php\admin_controls.php'
     $iniPath = Join-Path $reaPath 'proxy\ltu_collector.ini'
     $credentialsExamplePath = Join-Path $reaPath 'proxy\credentials.example.json'
+    $planetrackCredentialsExamplePath = Join-Path $reaPath 'proxy\planetrack_credentials.example.json'
     $watchdogPath = Join-Path $reaPath 'proxy\run_collector_watchdog.ps1'
     $installTaskPath = Join-Path $reaPath 'proxy\install_collector_task.ps1'
     $removeTaskPath = Join-Path $reaPath 'proxy\remove_collector_task.ps1'
     $readmePath = Join-Path $reaPath 'LIESMICH.txt'
     $thirdPartyNoticesPath = Join-Path $reaPath 'user\MSFS Live Traffic Utility\THIRD_PARTY_NOTICES.txt'
-    foreach ($path in @($phpPath, $demandModulePath, $tracksModulePath, $iniPath, $credentialsExamplePath,
-                        $watchdogPath, $installTaskPath, $removeTaskPath, $readmePath,
+    foreach ($path in @($phpPath, $demandModulePath, $tracksModulePath, $adminControlsModulePath,
+                        $iniPath, $credentialsExamplePath, $planetrackCredentialsExamplePath,
+                        $watchdogPath, $installTaskPath,
+                        $removeTaskPath, $readmePath,
                         $thirdPartyNoticesPath)) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
             throw "Build-Ausgabe fehlt: $path"
@@ -38,11 +42,19 @@ try {
     if (Test-Path -LiteralPath $credentialsPath) {
         throw 'Build-Ausgabe enthaelt credentials.json; OpenSky-Secrets duerfen nie im committeten rea-Ordner liegen.'
     }
+    $planetrackCredentialsPath = Join-Path $reaPath 'proxy\planetrack_credentials.json'
+    if (Test-Path -LiteralPath $planetrackCredentialsPath) {
+        throw 'Build-Ausgabe enthaelt planetrack_credentials.json; PlaneTrack-Secrets duerfen nie im committeten rea-Ordner liegen.'
+    }
     $credentialsTemplate = [System.IO.File]::ReadAllText($credentialsExamplePath)
     $hasClientIdPlaceholder = $credentialsTemplate -match 'PASTE_OPEN_SKY_CLIENT_ID_HERE'
     $hasClientSecretPlaceholder = $credentialsTemplate -match 'PASTE_OPEN_SKY_CLIENT_SECRET_HERE'
     if (-not $hasClientIdPlaceholder -or -not $hasClientSecretPlaceholder) {
         throw 'credentials.example.json ist nicht mehr ein rein unverbindlicher Platzhalter.'
+    }
+    $planetrackCredentialsTemplate = [System.IO.File]::ReadAllText($planetrackCredentialsExamplePath)
+    if ($planetrackCredentialsTemplate -notmatch 'PASTE_PLANETRACK_API_KEY_HERE') {
+        throw 'planetrack_credentials.example.json ist nicht mehr ein rein unverbindlicher Platzhalter.'
     }
 
     $phpText = [System.IO.File]::ReadAllText($phpPath)
@@ -70,9 +82,11 @@ ACHTUNG: Dieser von GitHub Actions erzeugte rea-Ordner wird nach erfolgreichem
 Build in das Repository auf main committet und ist noch NICHT deploybereit.
 PHP und Collector-INI enthalten absichtlich denselben oeffentlichen CI-Platzhalter:
 $TokenPlaceholder
-OpenSky-Credentials sind NICHT enthalten. credentials.example.json ist nur eine
-Vorlage; echte OAuth2-Zugangsdaten lokal auf dem Proxy-PC in credentials.json setzen.
-Diesen Ordner NICHT unveraendert auf einen Webserver kopieren oder den Collector starten.
+OpenSky- und PlaneTrack-Credentials sind NICHT enthalten. credentials.example.json und
+planetrack_credentials.example.json sind nur Platzhalter; echte Zugangsdaten lokal auf
+dem Proxy-PC in credentials.json bzw. planetrack_credentials.json setzen.
+PlaneTrack-Key niemals an Clients oder auf den Webspace kopieren. Diesen Ordner NICHT
+unveraendert auf einen Webserver kopieren oder den Collector starten.
 
 Privates Token erzeugen und in beide Dateien eintragen (PowerShell im entpackten rea-Ordner):
   .\tools\generate_token.ps1 -OutputPath .\token.txt

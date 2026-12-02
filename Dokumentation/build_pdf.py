@@ -40,7 +40,7 @@ ROOT = Path(__file__).resolve().parent
 SOURCE = ROOT / "Projekt-Dokumentation.md"
 OUTPUT = ROOT / "Projekt-Dokumentation.pdf"
 # Keep the PDF's metadata aligned with the documented review date and builds reproducible.
-os.environ.setdefault("SOURCE_DATE_EPOCH", "1791676800")  # 2026-10-11 00:00:00 UTC
+os.environ.setdefault("SOURCE_DATE_EPOCH", "1796169600")  # 2026-12-02 00:00:00 UTC
 
 NAVY = colors.HexColor("#14263D")
 INK = colors.HexColor("#243447")
@@ -541,7 +541,7 @@ def build_pdf() -> None:
         Spacer(1, 2 * mm),
         Paragraph("Desktopanwendung · ADS-B-Livekarte · MSFS/SimConnect · PHP-Proxy · C++-Collector", STYLES["CoverMetaDE"]),
         Spacer(1, 13 * mm),
-        Paragraph("Dokumentstand: 11. Oktober 2026", STYLES["CoverMetaDE"]),
+        Paragraph("Dokumentstand: 2. Dezember 2026", STYLES["CoverMetaDE"]),
         Paragraph("Zielgruppe: Anwender, Entwickler und Proxy-Betreiber", STYLES["CoverMetaDE"]),
         Spacer(1, 18 * mm),
         Paragraph(

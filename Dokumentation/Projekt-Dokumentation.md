@@ -1,6 +1,6 @@
 # MSFS Live Traffic Utility – technische Projektdokumentation
 
-- **Dokumentstand:** 11. Oktober 2026
+- **Dokumentstand:** 2. Dezember 2026
 - **Zielgruppe:** Anwender, Entwickler und Betreiber eines eigenen Proxy-Stacks
 - **Sprache:** Deutsch
 
@@ -39,10 +39,11 @@ Die Anwendung und insbesondere KI-Injektion sowie Modellzuordnung bleiben experi
 
 1. **Qt-Client:** `main.py` stellt Fenster, Werkzeugleisten, Flugzeugtabelle, Detailbereich und QWebEngine-Karte bereit. `settings_dialog.py` enthält den mehrseitigen Einstellungsdialog.
 2. **Traffic-Engine:** `traffic_core.py` fragt Verkehr ab, normalisiert Antworten, verwaltet Filter, Suche, Auswahl, Flugspuren und Zustands-Snapshots. Die Engine ist unabhängig von der Qt-Oberfläche testbar.
-3. **Web-Relay:** `proxy/index.php` ist PHP-Endpunkt, öffentlicher Status und Admin-Konsole. Es speichert regionale Antworten, Demand, Client-Heartbeats und Mesh-Zustand als Dateien; eine Datenbank ist nicht erforderlich.
+3. **Web-Relay:** `proxy/index.php` ist PHP-Endpunkt, öffentlicher Status und Admin-Konsole. Es speichert regionale Antworten, Demand, Client-Heartbeats, Mesh-Zustand und globale MSFS-Steuerungen als Dateien; eine Datenbank ist nicht erforderlich.
 4. **Collector:** `proxy/ltu_collector.cpp` ist ein Windows-Programm auf dem Betreiber-PC. Es fragt aktive Demand-Regionen beim PHP-Relay ab, ruft passende Upstream-Daten ab und sendet Ergebnisse token-geschützt zurück.
 5. **Peer-Mesh:** `peer_net.py` führt Heartbeats aus und setzt die vom Server bestimmte Rolle um. Ein gewählter Client kann im Fehlerfall Verkehr über die Webseite an die übrigen Clients weiterreichen.
 6. **MSFS-Anbindung:** `msfs_ai.py` verwaltet SimConnect, Spielerposition, AI-Spawns und Parkflugzeug-Füller in einem von der GUI unabhängigen Worker.
+7. **Steuerungen:** `aircraft_controls.py` synchronisiert die persistenten globalen ICAO-Hex-Ausnahmen und einmaligen Clear/Restart-Befehle des PHP-Proxys; lokale Ausnahmen bleiben in QSettings.
 
 ### 2.2 Standardpfad und Ausweichstufen
 
@@ -78,6 +79,8 @@ Die Hauptansicht enthält Leaflet-Karte, Live-Tabelle und Detailbereich. Die Kar
 - **Rechtsklick auf die Karte:** nächstgelegenes Flugzeug auswählen.
 - **Enter in der Suche:** ersten Treffer auswählen und anspringen.
 
+Die zusätzliche Steuerungszeile bietet **Alles löschen & neustarten** sowie das dauerhafte Auslassen eines Flugzeugs anhand seiner ICAO-Hex-Kennung. Die lokale Ausnahme lässt sich wieder entfernen und betrifft nur die MSFS-KI-Injektion dieses PCs; Karte und ADS-B-Daten bleiben davon unberührt. Globale Ausnahmen aus der Admin-Konsole gelten zusätzlich für alle Desktop-Apps, die den Proxy-Steuerungsendpunkt abfragen. Der lokale Clear/Restart leert die Traffic-Anzeige einschließlich Marker, Trails und Prozess-Cache, entfernt die von LTU injizierte KI und startet Kartenabfrage sowie KI-Verarbeitung neu.
+
 Die Tabelle wird parallel zur Karte aktualisiert. Ausgewählte Flugzeuge zeigen verfügbare Airline-, Kategorie-, Routen- und Navigationsdaten. Die Routensuche fragt adsbdb ab, kann eine Großkreisroute zeichnen und Start-/Zielflugplatzmarkierungen ergänzen.
 
 ### 3.2 Darstellung und Export
@@ -90,7 +93,7 @@ Flugspuren werden inkrementell und längenbegrenzt angezeigt. Der Proxy speicher
 
 ### 3.3 Einstellungen und Speicherung
 
-Der PySide6-Einstellungsdialog ist mehrseitig. Er bearbeitet unter anderem Verbindung, Proxy und Mesh, Kartenstil und eigene Tiles, Kartenmittelpunkt und Zoom, Theme- und Höhenfarben, Icon-Größen, Filter und Aktualisierungsintervall sowie Simulatoroptionen. Die Werte und Fenstergeometrie werden benutzerspezifisch über QSettings gespeichert; Änderungen werden, soweit möglich, sofort übernommen. Ein Wechsel des Community-Ordners oder der SimConnect-DLL erfordert einen Neustart.
+Der PySide6-Einstellungsdialog ist mehrseitig. Er bearbeitet unter anderem Verbindung, Proxy und Mesh, Kartenstil und eigene Tiles, Kartenmittelpunkt und Zoom, Theme- und Höhenfarben, Icon-Größen, Filter und Aktualisierungsintervall sowie Simulatoroptionen. Die Werte und Fenstergeometrie werden benutzerspezifisch über QSettings gespeichert; Änderungen werden, soweit möglich, sofort übernommen. Auch lokale ICAO-Hex-Ausnahmen und die zuletzt verarbeitete globale Clear/Restart-Generation werden in QSettings gespeichert. Ein Wechsel des Community-Ordners oder der SimConnect-DLL erfordert einen Neustart.
 
 Der Dialog kann vorherige Standardwerte anzeigen und wiederherstellen. Dabei bleiben gespeicherte Proxy-Zugangsdaten, Mesh-Name und lokale MSFS-Pfade erhalten. `colors.json` ist die Konfiguration für ausgelieferte Entwickler-/Distributoren-Standardwerte: Theme-, Label-, Notfall- und Akzentfarben, Höhenfarbverlauf, Icons, Karte, Proxy und Peer-Mesh.
 
@@ -104,7 +107,9 @@ Die UI-Sprache wird anhand der Betriebssystem-Locale automatisch auf Deutsch ode
 
 ### 4.1 SimConnect und KI-Verkehr
 
-SimConnect ist für den Kartenmodus nicht notwendig. Bei erkannter Simulatorverbindung kann die Anwendung Spielerposition und Flugzeugstatus verwenden. KI-Injektion ist standardmäßig beim erkannten Simulator vorgesehen und kann über die Werkzeugleiste unabhängig von der Verkehrskarte ein- und ausgeschaltet werden. Die Verbindung wird erneut geprüft, falls der Simulator erst nach dem Programmstart läuft.
+SimConnect ist für den Kartenmodus nicht notwendig. Bei erkannter Simulatorverbindung kann die Anwendung Spielerposition und Flugzeugstatus verwenden. KI-Injektion ist standardmäßig beim erkannten Simulator vorgesehen und kann über die Werkzeugleiste unabhängig von der Verkehrskarte ein- und ausgeschaltet werden. Lokale und globale ICAO-Hex-Ausnahmen verhindern neue Spawns und entfernen bereits injizierte Exemplare. Die Verbindung wird erneut geprüft, falls der Simulator erst nach dem Programmstart läuft. Für Live-KI-Verkehr — auch für zunächst geparkte Abflüge — versucht der Worker beim Objekt-Callback und erneut beim Beginn des Abflugs, `TRANSPONDER STATE:1` auf den MSFS-Wert `4` (ALT/Höhenmeldung, Mode C) zu setzen. Wird der Schreibzugriff abgelehnt, versucht der Worker ihn bei bewegtem Verkehr erneut; während des Flugs bekräftigt er die Einstellung alle 30 Sekunden. Künstliche Parkfüller werden nicht umgeschaltet. Die Einstellung soll kompatible Cockpit-TCAS-Systeme zur Höhenmeldung veranlassen. Eine reale MSFS-/Cockpit-TCAS-Prüfung bleibt erforderlich: Die Anzeige unterhalb von 10.000 ft hängt zusätzlich von Reichweite und TCAS-Implementierung des jeweiligen Flugzeugs ab. Ein globales ADS-B-Bodenflag wird nicht auf alle Live-KI-Positionsupdates übertragen. Bei der ausdrücklich bestätigten Ankunftsbehandlung dient `OnGround=True` nur als Platzierungsflag; eine probeweise Positionierung gilt nicht als Bodenbeleg. Maßgeblich für das endgültige Aufsetzen ist zusätzlich die am konkreten SimObject gemessene MSFS-Bodenhöhe.
+
+Bei aktiver KI-Injektion überwacht der Worker die MSFS-Spielerposition als Zentrum der lokalen Traffic-Abfrage und AI-Spawns. Überschreitet sie zehn Minuten lang nicht die Bewegungsschwelle von 100 m, erscheint einmal pro Stillstandsphase eine Toast-Meldung mit Systemton. Der Hinweis empfiehlt bei unerwartetem Stillstand den vorhandenen Knopf **Alles löschen & neustarten**, startet den Traffic aber nicht selbsttätig neu. Erkannte Bewegung, eine unterbrochene Spielerpositionsabfrage, pausierte KI-Injektion oder ein Clear/Restart setzen die Überwachung zurück. Daher kann die Meldung auch bei einem beabsichtigten längeren Halt erscheinen; sie ist ein Hinweis, keine Bestätigung eines SimConnect-Fehlers.
 
 SimConnect benötigt eine verwendbare `SimConnect.dll`. Windows-Builds bündeln die Projektdatei; `MSFS_SIMCONNECT_DLL` kann auf eine lokale kompatible DLL verweisen. KI-Injektion verlangt außerdem MSFS 2020 oder 2024 und kompatible, lokal installierte Modelle. FSLTL-Basismodelle werden empfohlen, aber nicht mitgeliefert.
 
@@ -122,6 +127,22 @@ Parkflugzeug-Füller sind künstliche, statische SimObjects am Boden und keine e
 
 SimConnect stellt keine verlässliche Zahl freier Parkpositionen bereit. Die Füller-Erzeugung endet beim ersten abgelehnten Spawn oder an der konfigurierten Sicherheitsgrenze. Das Verhalten ist bestmöglich, keine Zusage für das Auffüllen jeder Position. Ein geparkter Live-Flug mit bekannter Route wechselt in den Abflugmodus, wenn die gemeldete Geschwindigkeit mindestens 25 Knoten erreicht oder die Steigrate über 200 Fuß/min liegt; er wird nach standardmäßig 900 Sekunden Wartezeit ohne Abflug wieder entfernt. Für die routegestützte Erkennung eines Flugplatzes in der Nähe des Spielers gilt standardmäßig ein Radius von 8 km. Aktive Füllerparameter sind in `msfs_ai.py` und `routes.py` konfigurierbar.
 
+### 4.4 FlightMesh GateSync und Parkpositionen
+
+LTU liest GateSync ausschließlich aus `%LOCALAPPDATA%\FlightMesh\GateSync\gates.json`; `FLIGHTMESH_GATESYNC_PATH` kann den Dateipfad für abweichende Installationen überschreiben. Die Synchronisation ist unidirektional: FlightMesh ist die Quelle und verwaltet Datei sowie Reservierungen; LTU schreibt nichts zurück und legt weder Datei noch Ordner an.
+
+Ein gemeinsamer `GateSyncReader` prüft Datei-Metadaten (Änderungszeit, Größe und — falls vorhanden — Dateikennung) und lädt den JSON-Inhalt nur bei einer Änderung neu. Karte und Spawn-Worker verwenden denselben gesperrten Cache: Die Karte erhält Gate-Snapshots über den Traffic-State, zusätzlich prüft ein Qt-Timer alle fünf Sekunden auf Änderungen. Bei unvollständigem oder ungültigem JSON behält LTU den letzten gültigen Snapshot, statt Gates aufgrund eines kurzzeitigen Schreib-/Lesefehlers freizugeben. Ablaufzeiten werden bei jedem Snapshot erneut geprüft, sodass abgelaufene Einträge auch ohne neue Dateiänderung aus Karte und Spawn-Schutz verschwinden.
+
+Aus `airports[].gates[]` werden nur Gates mit Status `reserved` oder `occupied` und ohne abgelaufenes `expires_at` übernommen. Sie erscheinen auf der Karte an den JSON-Koordinaten als grüne Marker. Der Spawn-Worker prüft denselben aktuellen Snapshot vor dem Parken und lässt Positionen innerhalb von 75 m eines geschützten Gates aus.
+
+Die SimConnect-Parked-Aircraft-API wählt Parkpositionen selbst aus und bietet hier keine verlässliche Ausschlussliste für einzelne Gates. Hat ein Flughafen aktive GateSync-Reservierungen, pausiert LTU dort daher die künstlichen Parkfüller. Live-Abflüge werden an ihrer ADS-B-Position als Bodenflugzeug statt auf einer beliebigen Simulator-Parkposition erzeugt. Liegt die gemeldete Position innerhalb von 75 m eines geschützten Gates, wird der LTU-Spawn ausgelassen. Abgelaufene Reservierungen blockieren keine Parkposition mehr und werden aus der Kartenansicht entfernt.
+
+### 4.5 Ankunftsflugzeuge nach dem Aufsetzen
+
+Die Ankunftslogik greift erst, wenn die Route zum aktuellen Spieler-Flugplatz passt und ADS-B/OpenSky den Flug ausdrücklich als am Boden meldet (`alt_baro = "ground"` oder ein `on_ground`-Flag). Eine niedrige Geschwindigkeit und Höhe allein lösen das Umsetzen nicht aus. Bei bestätigter Landung wird das SimConnect-Flugzeug am gemeldeten Aufsetzpunkt probeweise positioniert. Für die endgültige Position liest die Anwendung danach beim konkreten KI-SimObject das SimConnect-SimVar `GROUND ALTITUDE` (Oberflächenhöhe in Metern, in Fuß umgerechnet) sowie dessen tatsächliche Koordinaten. Eine Probe an einer anderen Position oder außerhalb des plausiblen Höhenbereichs wird verworfen. Erst die so gemessene MSFS-Bodenhöhe wird mit `OnGround=True` als endgültige Höhe gesetzt; ADS-B-Höhe, letzte Flugzeughöhe und Flughafen-Referenzhöhe gelten ausdrücklich nicht als Nachweis der Bodenoberfläche. Währenddessen sucht die Software asynchron in lokalen MSFS-Szenerie-BGL-Dateien nach dem Flughafenlayout. Wird ein Taxiway-Abschnitt in höchstens 1,5 km Entfernung gefunden, wird auch dort die lokale MSFS-Bodenhöhe separat abgefragt und verwendet, bevor das Flugzeug nach einer kurzen Standzeit entfernt wird. Abflüge, geparkte Live-Flüge und künstliche Parkfüller verwenden diese Ankunftslogik nicht.
+
+Die Szeneriesuche berücksichtigt den ausgewählten Community-Ordner, `UserCfg.opt` sowie optionale Pfadüberschreibungen. Wenn kein geeignetes lokales Taxiway-Layout gefunden oder innerhalb der Wartefrist geladen wird, bleibt die Ankunft auf der zuvor höhenverifizierten Aufsetzposition und wird von dort entfernt. Ist die reale Bodenhöhe am Aufsetzpunkt nach mehreren SimConnect-Versuchen nicht verfügbar, wird das Flugzeug ohne unbestätigte Höhenkorrektur entfernt, statt ein Schweben als Landung zu behandeln. Eine reale MSFS-/SimConnect-Verifikation ist für den Release-Test erforderlich.
+
 ## 5. Konfiguration und Umgebungsvariablen
 
 ### 5.1 Proxy-URL und Token
@@ -133,7 +154,7 @@ Die URL-Auflösung für den Desktop erfolgt in dieser Reihenfolge:
 3. erste Nicht-Kommentarzeile in `page.txt`,
 4. `colors.json` unter `proxy.url`.
 
-`page.txt` ist gitignored und kann neben dem Quellskript oder der gepackten EXE liegen. `page.example.txt` ist eine Vorlage. `LTU_PROXY_TOKEN` überschreibt das gespeicherte Token; ein Token kann außerdem in den Einstellungen bzw. Standardwerten stehen. Öffentliche Traffic-Abfragen und die öffentliche Statusseite benötigen im Normalfall kein Collector-Token; geschützte Collector-Aktionen und die Admin-Konsole schon.
+`page.txt` ist gitignored und kann neben dem Quellskript oder der gepackten EXE liegen. `page.example.txt` ist eine Vorlage. `LTU_PROXY_TOKEN` überschreibt das gespeicherte Token; ein Token kann außerdem in den Einstellungen bzw. Standardwerten stehen. Öffentliche Traffic-Abfragen, die öffentliche Statusseite und das reine Lesen globaler Steuerungsregeln benötigen im Normalfall kein Collector-Token; geschützte Collector-Aktionen, Änderungen an globalen Steuerungen und die Admin-Konsole schon.
 
 ### 5.2 Wichtige Werte
 
@@ -143,18 +164,22 @@ Die URL-Auflösung für den Desktop erfolgt in dieser Reihenfolge:
 | `LTU_PROXY_TOKEN` | Überschreibt gespeichertes Proxy-Token. |
 | `LTU_MESH=off` | Deaktiviert das Peer-Mesh. |
 | `peer_net.enabled`, `peer_net.name` | Mesh-Aktivierung und optionaler Anzeigename in `colors.json` bzw. QSettings. |
+| `FLIGHTMESH_GATESYNC_PATH` | Überschreibt den ausschließlich lesend geöffneten FlightMesh-GateSync-Dateipfad. |
 | `MSFS_COMMUNITY_PATH` | Überschreibt die erkannte Community-Ordnerangabe. |
 | `MSFS_PACKAGES_PATH` | Gibt einen Packages-Ordner an bzw. überschreibt den Standard. |
+| `MSFS_SCENERY_PATH` | Zusätzlicher bzw. priorisierter lokaler Szeneriepfad für Airport-BGL-Dateien. |
 | `MSFS_SIMCONNECT_DLL` | Pfad zu einer lokalen SimConnect-DLL. |
 | `MSFS_AIRPORT_ICAO` | Überschreibt die Erkennung des Parkflugzeug-Flugplatzes. |
 | `MSFS_MAX_PARKED_FILLERS` | Obergrenze künstlicher Parkflugzeuge (Standard: 50). |
 | `MSFS_PARKED_FILLER_MODEL` | Überschreibt das installierte A20N-Standardmodell. |
-| `MSFS_SPAWN_RADIUS_KM` | Maximale Entfernung für Live-AI-Spawns vom Spieler (Standard: 35 km). |
+| `MSFS_SPAWN_RADIUS_KM` | Maximale Entfernung für Live-AI-Spawns vom Spieler (Standard: 35 km; in den Einstellungen auf 5–80 km anpassbar). |
 | `MSFS_MAX_AI_AIRCRAFT` | Maximale Anzahl gleichzeitiger Live-AI-Flugzeuge (Standard: 25). |
 | `MSFS_SPAWN_SETTLE_SEC` | Pause nach einem Spawn-Aufruf (Standard: 0,35 s). |
 | `MSFS_PARKED_DEPART_GS` | Geschwindigkeitsschwelle zum Erkennen eines Abflugs aus Parkposition (Standard: 25 kt). |
 | `MSFS_MAX_PARKED_WAIT_SEC` | Maximale Wartezeit eines Park-Füllers (Standard: 900 s). |
 | `MSFS_AIRPORT_RADIUS_KM` | Nähe-Radius der routengestützten Flugplatzerkennung (Standard: 8 km). |
+| `MSFS_ARRIVAL_TAXIWAY_DWELL_SEC` | Standzeit auf dem gefundenen Taxiway vor dem Entfernen einer Ankunft (Standard: 5 s, mindestens 1 s). |
+| `MSFS_ARRIVAL_SCENERY_WAIT_SEC` | Höchste Wartezeit auf ein noch ladendes lokales Taxiway-Layout (Standard: 45 s). |
 
 `colors.json` kann Tile-URL, Attribution und maximale Zoomstufe festlegen. Eine eigene Tile-URL muss `{z}`, `{x}`, `{y}` enthalten. Die Nutzung des Tile-Servers und dessen Attribution sind unabhängig von ADS-B-Datenbedingungen.
 
@@ -183,7 +208,7 @@ Der Collector kann OpenSky OAuth2 `client_credentials` für regionale `/api/stat
 - Laut OpenSky kostet `/states/all` je nach BBox-Fläche 1–4 Credits. Dokumentierte Kontingente sind 400 Credits/Tag anonym pro IP, 4.000 für Standardkonten und 8.000 für aktive Feeder. Diese Anbieterwerte können sich ändern; aktuelle [OpenSky-REST-Dokumentation](https://openskynetwork.github.io/opensky-api/rest.html) beachten.
 - Der direkte anonyme Desktop-Fallback begrenzt den Radius auf 250 km und Abfragen auf höchstens eine je 15 Minuten pro Prozess. Das sind maximal 96 Abfragen bzw. 384 Credits in 24 Stunden bei vier Credits je Abfrage. Der Timer wird beim Neustart zurückgesetzt und koordiniert keine weiteren Nutzer hinter derselben öffentlichen IP.
 
-OpenSky-State-Arrays werden anhand dokumentierter Indizes normalisiert: `baro_altitude` (Index 7) und `geo_altitude` (13) bleiben getrennt und werden von Metern in Fuß umgerechnet; `velocity` (9) wird von m/s in Knoten, `vertical_rate` (11) von m/s in Fuß/min umgerechnet; `on_ground` ist Index 8. Die Live-API ist für Forschung und nicht-kommerzielle Nutzung vorgesehen.
+OpenSky-State-Arrays werden anhand dokumentierter Indizes normalisiert: `time_position` (Index 3) bleibt als absolute Positionszeit erhalten und wird gegen das Alter gecachter Snapshots ausgewertet; `baro_altitude` (Index 7) und `geo_altitude` (13) bleiben getrennt und werden von Metern in Fuß umgerechnet; `velocity` (9) wird von m/s in Knoten, `vertical_rate` (11) von m/s in Fuß/min umgerechnet; `on_ground` ist Index 8. Das Positionsalter verhindert, dass eine verspätete oder gecachte Meldung als neue Position behandelt wird und die simulierte Bewegung rückwärts korrigiert. Die Live-API ist für Forschung und nicht-kommerzielle Nutzung vorgesehen.
 
 ### 6.5 Routen- und Kartendaten
 
@@ -193,9 +218,9 @@ Routeninformationen kommen über adsbdb (`routes.py`) und sind kein weiterer ADS
 
 ### 7.1 Rollen und Datenhaltung
 
-Der PHP-Endpunkt `proxy/index.php` nimmt öffentliche Client-Anfragen an, protokolliert grobe aktive Nachfrage, speichert Collector-Antworten und stellt Status-/Adminseiten bereit. `proxy/client_demand.php` verwaltet kurzlebige Demand-Regionen; `proxy/aircraft_tracks.php` speichert sampled Flugspuren. Der C++-Collector nutzt Windows WinHTTP und benötigt keine zusätzlichen C++-Bibliotheken. Er verarbeitet aktive Client-Nachfrage, ruft Regionalquellen ab und schiebt Ergebnisse mit `X-LTU-Token` an PHP.
+Der PHP-Endpunkt `proxy/index.php` nimmt öffentliche Client-Anfragen an, protokolliert grobe aktive Nachfrage, speichert Collector-Antworten und stellt Status-/Adminseiten bereit. `proxy/client_demand.php` verwaltet kurzlebige Demand-Regionen; `proxy/aircraft_tracks.php` speichert sampled Flugspuren; `proxy/admin_controls.php` verwaltet globale MSFS-Steuerungen. Der C++-Collector nutzt Windows WinHTTP und benötigt keine zusätzlichen C++-Bibliotheken. Er verarbeitet aktive Client-Nachfrage, ruft Regionalquellen ab und schiebt Ergebnisse mit `X-LTU-Token` an PHP.
 
-PHP speichert `ltu_index.json`, `ltu_source_status.json`, `ltu_clients.json`, `ltu_mesh.json`, `ltu_relay.json`, komprimierte `ltu_r_<region>.json.gz`-Regionaldaten und `ltu_h_<region>_<zeitstempel>.json.gz`-Replay-Snapshots. Der Push-Log ist im Index enthalten. Das einstündige Track-Verzeichnis und Demand liegen im System-Temp-Verzeichnis außerhalb des Webroots. Es ist keine Datenbank erforderlich. PHP muss in seinem Laufzeitverzeichnis und im System-Temp-Verzeichnis schreiben dürfen; direkte HTTP-Downloads interner JSON-/GZip-Dateien müssen serverseitig blockiert werden.
+PHP speichert `ltu_index.json`, `ltu_source_status.json`, `ltu_clients.json`, `ltu_mesh.json`, `ltu_relay.json`, `ltu_controls.json`, komprimierte `ltu_r_<region>.json.gz`-Regionaldaten und `ltu_h_<region>_<zeitstempel>.json.gz`-Replay-Snapshots. Der Push-Log ist im Index enthalten. `ltu_controls.json` hält die dauerhafte globale ICAO-Hex-Ausnahmeliste und den Clear/Restart-Zähler; nur Änderungen über die Admin-Konsole benötigen das gemeinsame Token. Das einstündige Track-Verzeichnis und Demand liegen im System-Temp-Verzeichnis außerhalb des Webroots. Es ist keine Datenbank erforderlich. PHP muss in seinem Laufzeitverzeichnis und im System-Temp-Verzeichnis schreiben dürfen; direkte HTTP-Downloads interner JSON-/GZip-Dateien müssen serverseitig blockiert werden.
 
 Regionale Demand-Einträge verfallen nach 20 Sekunden, die öffentliche Demand-Obergrenze beträgt 64 Regionen und PHP schreibt denselben Demand-Bereich höchstens einmal je fünf Sekunden neu. Der Collector pollt standardmäßig alle 5 Sekunden; eingestellte Intervalle werden im Demand-Poll auf 2–10 Sekunden begrenzt. Regionale Provider werden feedweit mindestens eine Sekunde auseinander gehalten. Das maximale öffentliche Regionalgebiet beträgt 463 km (250 NM). PHP behandelt Regionalsnapshots standardmäßig nach 30 Sekunden als veraltet (`LTU_MAX_AGE`); Push-Metadaten können quellenspezifische Frischefenster setzen. Quellstatus gilt ohne Override 90 Sekunden als frisch (`LTU_SOURCE_FRESH`). Optionale `region=LAT,LON,RADIUS_KM`-Einträge in der Collector-INI oder CLI begrenzen nur aktuelle Client-Nachfrage und starten keine eigenen Upstream-Abfragen.
 
@@ -212,7 +237,9 @@ Regionale Demand-Einträge verfallen nach 20 Sekunden, die öffentliche Demand-O
 | `POST ?action=relay_push` / `GET ?action=relay_pull` | Gewähltes Relay / Clients | Veröffentlicht bzw. liefert vom Webserver gefilterte Relay-Daten. Es wird keine direkte Clientverbindung geöffnet. |
 | `GET ?action=healthdata` / `?action=statuspage` | Öffentlich, kein Token | Bereinigte Statusdaten als JSON bzw. öffentliche HTML-Statusseite. Ohne `action` ist die Statusseite der Standard. |
 | `GET ?action=status` | Öffentlich, kein Token | Regionsalter/-anzahl und bereinigter Push-Log. |
-| `GET ?action=console` | Admin, gemeinsames Token | Geschützte Konsole mit Regionen, Verkehr, Push-Log, Karte, Push-Diagramm und Replay. |
+| `GET ?action=controls` | Desktop-Clients, nur lesend | ICAO-Hex-Ausnahmen und aktuelle Clear/Restart-Generation; keine Client- oder Zugangsdaten. |
+| `POST ?action=controls` | Admin, gemeinsames Token | Globale ICAO-Hex-Ausnahme hinzufügen/entfernen oder Clear/Restart an verbundene Desktop-Apps senden. |
+| `GET ?action=console` | Admin, gemeinsames Token | Geschützte Konsole mit Regionen, Verkehr, Push-Log, Karte, Push-Diagramm, Replay und MSFS-Steuerung. |
 | `GET ?action=hist&region=<id>&ts=<unix>` | Admin-Konsole, Token | Holt einen regionalen Replay-Snapshot. |
 | `GET ?action=track&hex=<icao>` / `?action=track&flight=<callsign>` | Client, öffentlich | Liefert die gespeicherte einstündige Flugspur per ICAO-Hex oder Rufzeichen. |
 
@@ -222,7 +249,7 @@ Wenn PHP Demand nicht speichern kann, liefert `action=traffic` trotzdem `demand_
 
 Die öffentliche Statusseite ist ohne gemeinsames Token erreichbar. Sie lädt Statusdaten alle fünf Sekunden und zeigt Proxy-/Collector-Erreichbarkeit, Regionen und Flugzeuge, aktive Nachfrage, Quellstatus, Clients sowie gewähltes Relay und Relay-Frische. Eine Matrix Client × Komponente zeigt Proxy, adsb.lol, adsb.fi, OpenSky und MSFS. Grün bedeutet gesund, Orange Rate-Limit/HTTP 429, Rot ausgefallen und Grau noch nicht gemeldet. Quellstatus hat quellenspezifische Frischefenster und kann als veraltet markiert werden; ohne aktive Nachfrage wird pausierte Sammlung angezeigt.
 
-Die Admin-Konsole liegt unter `?action=console` und verlangt das private gemeinsame Token. Sie zeigt Regionsstatus, aktuelle Flugzeuge und Push-Log, Live-Karte mit Regionengrenzen und höhengefärbtem Verkehr, Push-Zählerdiagramm sowie Replay-Steuerung je Region mit Zeitregler und Play-Taste. Die Oberfläche aktualisiert Daten mit `fetch` ohne vollständigen Seitenreload. Pro Region entsteht jede Minute ein reduzierter Positions-/Höhensnapshot; etwa 90 Minuten Replay-Material bleiben erhalten. Die eigenständige Track-API hält Flugzeugspuren eine Stunde vor.
+Die Admin-Konsole liegt unter `?action=console` und verlangt das private gemeinsame Token. Sie zeigt Regionsstatus, aktuelle Flugzeuge und Push-Log, Live-Karte mit Regionengrenzen und höhengefärbtem Verkehr, Push-Zählerdiagramm sowie Replay-Steuerung je Region mit Zeitregler und Play-Taste. Der Bereich **MSFS-Steuerung** pflegt globale dauerhafte ICAO-Hex-Ausnahmen und sendet **Alles löschen & neustarten** an Desktop-Apps. Desktop-Clients fragen den nur lesbaren Steuerungszustand alle zehn Sekunden ab, wenden neue Ausnahmen auf die MSFS-Injektion an und führen einen frischen Clear/Restart-Befehl höchstens einmal innerhalb von 120 Sekunden aus; bereits gespeicherte Generationen werden nicht wiederholt. Die Oberfläche aktualisiert Daten mit `fetch` ohne vollständigen Seitenreload. Pro Region entsteht jede Minute ein reduzierter Positions-/Höhensnapshot; etwa 90 Minuten Replay-Material bleiben erhalten. Die eigenständige Track-API hält Flugzeugspuren eine Stunde vor.
 
 Collector-Quellstatus beschreibt die Upstream-Abrufe, nicht die Erreichbarkeit des PHP-Hosts selbst. Ein veralteter Quellstatus beweist daher keinen Ausfall der Webseite.
 
@@ -243,7 +270,7 @@ Für eine unabhängige Instanz werden benötigt:
 
 | Pfad | Inhalt / Ziel |
 |---|---|
-| `rea/php/` | `index.php`, `client_demand.php`, `aircraft_tracks.php`; gemeinsam auf den Webhost kopieren. |
+| `rea/php/` | `index.php`, `client_demand.php`, `aircraft_tracks.php`, `admin_controls.php`; gemeinsam auf den Webhost kopieren. |
 | `rea/proxy/` | `ltu_collector.exe`, `ltu_collector.ini`, OpenSky-Vorlage und Watchdog-/Task-Skripte; auf den Collector-PC kopieren. |
 | `rea/user/MSFS Live Traffic Utility/` | Eigenständiger Qt-Client und `page.txt`; an Client-PCs verteilen. |
 | `rea/LIESMICH.txt` | Vom Build erzeugte Paketnotizen. Der CI-Build ergänzt `rea/TOKEN-SETUP.txt`. |
@@ -262,9 +289,9 @@ Nach dem Build sowohl `rea/proxy/ltu_collector.ini` als auch `rea/user/MSFS Live
 
 ### 8.3 Privates Token erzeugen und erneuern
 
-`token.txt` liegt neben `build_all.bat` und ist gitignored. Fehlt die Datei, erzeugt `build_all.bat` ein kryptografisch sicheres 256-Bit-Token. `generate_token.bat` erzeugt bzw. erneuert die Datei manuell und fragt vor dem Überschreiben nach. Gültig ist eine einzelne Zeile mit 8–256 Zeichen aus `A-Z`, `a-z`, `0-9`, Punkt, Unterstrich, Tilde und Bindestrich.
+`token.txt` liegt im nicht veröffentlichten Ordner `DO NOT UPLOAD/` (alternativ im Projektstamm) und ist gitignored. Fehlt die Datei, erzeugt `build_all.bat` ein kryptografisch sicheres 256-Bit-Token. `generate_token.bat` erzeugt bzw. erneuert die Datei manuell und fragt vor dem Überschreiben nach. Gültig ist eine einzelne Zeile mit 8–256 Zeichen aus `A-Z`, `a-z`, `0-9`, Punkt, Unterstrich, Tilde und Bindestrich.
 
-`build_all.bat` setzt denselben Wert in `rea/php/index.php` (`LTU_TOKEN`) und `rea/proxy/ltu_collector.ini`. Geschützt sind Collector-Pushes, Demand-Polls, Quellstatusmeldungen, Replay und Admin-Konsole. Das Client-Paket erhält das Collector-Token nicht. `token.txt` privat halten, nicht committen und nicht in den Webroot kopieren. Nach einer Erneuerung `build_all.bat` erneut ausführen und sowohl PHP als auch Collector-INI neu deployen; alte Dateien authentifizieren nicht mehr.
+`build_all.bat` setzt denselben Wert in `rea/php/index.php` (`LTU_TOKEN`) und `rea/proxy/ltu_collector.ini`. Geschützt sind Collector-Pushes, Demand-Polls, Quellstatusmeldungen, Replay, Admin-Konsole und Änderungen an globalen Steuerungen. Desktop-Clients lesen den bereinigten Steuerungszustand ohne Token; das Client-Paket erhält das private Token nicht. `token.txt` privat halten, nicht committen und nicht in den Webroot kopieren. Nach einer Erneuerung `build_all.bat` erneut ausführen und sowohl PHP als auch Collector-INI neu deployen; alte Dateien authentifizieren nicht mehr.
 
 ### 8.4 C++-Collector bauen
 
@@ -347,6 +374,7 @@ Für eine manuelle Bereitstellung gemeinsam hochladen:
 proxy/index.php
 proxy/client_demand.php
 proxy/aircraft_tracks.php
+proxy/admin_controls.php
 ```
 
 Das `LTU_TOKEN` in `index.php` muss dem `token` in der Collector-INI entsprechen. `build_all.bat` trägt das Token automatisch ein. PHP benötigt Schreibzugriff auf den Relay-Ordner und den System-Temp-Ordner. Interne JSON-/GZip-Dateien und Snapshots dürfen nicht direkt über HTTP abrufbar sein; Zugriff ausschließlich über `index.php` erlauben. Öffentliche Statusantworten geben weder Token noch rohe Demand-Geometrie preis.
@@ -370,7 +398,9 @@ Fällt das Relay länger als 45 Sekunden beim Heartbeat aus oder meldet `net_ok=
 | `main.py` | PySide6-Hauptfenster, Tabellen-/Detailansicht, Karten-WebView, Threadkoordination und Qt-Bridge. |
 | `settings_dialog.py` | Mehrseitiger Benutzereinstellungsdialog. |
 | `traffic_core.py` | UI-unabhängige Datenabfragen, Normalisierung, Filter, Suche, Tracks, Routen und Snapshots. |
-| `msfs_ai.py` | SimConnect-Verbindung, Spielerposition, AI-Spawns, Updates, Despawn und Parkflugzeuge. |
+| `aircraft_controls.py` | Abruf und Validierung globaler Proxy-Ausnahmen und Clear/Restart-Befehle. |
+| `msfs_ai.py` | SimConnect-Verbindung, Spielerposition, AI-Spawns, Updates, Despawn, Parkflugzeuge und bestätigte Ankunftslogik. |
+| `msfs_scenery.py` | Lokale MSFS-BGL-Airportlayouts, Taxiway-Netz und nächste Taxiway-Position. |
 | `aircraft_config.py` | Simulatorpfad-Erkennung und `aircraft.cfg`-Titelindex. |
 | `model_map.py`, `modelmap.txt` | VMR/FSLTL-Titelregeln und Auswahl eines lokalen Modells. |
 | `routes.py` | adsbdb-Routenabfrage, Cache und Flugplatznähe-Hilfsfunktionen. |
@@ -379,7 +409,7 @@ Fällt das Relay länger als 45 Sekunden beim Heartbeat aus oder meldet `net_ok=
 | `startup_splash.py` | Animierter Startbildschirm und tatsächliche Ladeschritte. |
 | `gui_web/` | `map.html`, JavaScript-Karte, SVG-Flugzeugsymbole und vendorte Leaflet-Dateien. |
 | `proxy/index.php` | PHP-API, Statusseite, Admin-Konsole, Dateien, Demand und Mesh-Wahl. |
-| `proxy/client_demand.php`, `proxy/aircraft_tracks.php` | Private Demand-Speicherung und einstündige Flugspuren. |
+| `proxy/client_demand.php`, `proxy/aircraft_tracks.php`, `proxy/admin_controls.php` | Private Demand-/Steuerungs-Speicherung, globale MSFS-Steuerungen und einstündige Flugspuren. |
 | `proxy/ltu_collector.cpp` | Windows-Collector mit WinHTTP, Providerabfragen und Token-Push. |
 | `scripts/` | Token-Generierung/-Anwendung, Kartenpaketprüfung und CI-Verteilung. |
 | `tests/` | Python-, PHP-, C++- und Qt-Mock-Tests. |
@@ -406,21 +436,27 @@ Kartenmodus ist aus dem Quellcode auch auf Linux/macOS vorgesehen; MSFS/SimConne
 
 ### 11.2 Headless-Python-Tests
 
-Die Tests benötigen weder ein Display noch einen aktiven Simulator oder Qt-Laufzeitbibliotheken. `requests` und `pytest` zusätzlich installieren, falls sie nicht bereits verfügbar sind.
+Die Tests benötigen weder ein Display noch einen aktiven Simulator oder Qt-Laufzeitbibliotheken. `requests` und `pytest` zusätzlich installieren, falls sie nicht bereits verfügbar sind. In Windows-Konsolen mit alter Codepage `PYTHONIOENCODING=utf-8` setzen, damit die Tests ihre Unicode-Ausgabe schreiben können.
 
 ```bash
 python -m py_compile \
   main.py settings_dialog.py startup_splash.py aircraft_config.py \
-  traffic_core.py routes.py msfs_ai.py model_map.py peer_net.py
+  aircraft_controls.py app_logging.py gate_sync.py traffic_core.py routes.py \
+  msfs_ai.py msfs_scenery.py model_map.py peer_net.py
 python tests/test_traffic_core.py
 python tests/test_aircraft_history.py
+python tests/test_app_logging.py
+python tests/test_gate_sync.py
 python tests/test_peer_net.py
 python tests/test_msfs_ai.py
+python tests/test_msfs_scenery.py
 python tests/mock_qt_test.py
-python -m pytest -q tests/test_aircraft_config.py tests/test_model_map.py
+python -m pytest -q tests/test_aircraft_controls.py tests/test_traffic_engine_controls.py \
+  tests/test_aircraft_config.py tests/test_model_map.py tests/test_traffic_core_units.py \
+  tests/test_traffic_motion.py
 ```
 
-Die Tests decken Engine-Logik, Filter, Suche, Tracks, Routen, TCAS-nahe Verarbeitung, Fehler-/429-Pfade, Proxyprotokoll, Mesh-Wahl/Relay, MSFS-Parkfüller, Konfigurations- und Modellzuordnung sowie Qt-Bridge, Einstellungen und CSV ab.
+Die Tests decken Engine-Logik, Filter, Suche, Tracks, Routen, TCAS-nahe Verarbeitung, Fehler-/429-Pfade, Proxyprotokoll und globale Steuerungen, Mesh-Wahl/Relay, MSFS-Parkfüller und Ankunftsbewegung, lokale BGL-Taxiway-Dekodierung, Sitzungsprotokolle, GateSync, Kartenbewegung, Konfigurations- und Modellzuordnung sowie Qt-Bridge, Einstellungen, lokale Ausnahmen und CSV ab.
 
 ### 11.3 C++- und PHP-Tests
 
@@ -436,12 +472,13 @@ done
 PHP-Syntax und Endpunkte prüfen:
 
 ```bash
-for file in proxy/index.php proxy/client_demand.php proxy/aircraft_tracks.php; do
+for file in proxy/index.php proxy/client_demand.php proxy/aircraft_tracks.php proxy/admin_controls.php; do
   php -l "$file"
 done
 php tests/test_client_demand.php
 php tests/test_opensky_proxy.php
 php tests/test_aircraft_tracks.php
+php tests/test_admin_controls.php
 ```
 
 GitHub Actions führt Python-, PHP-, C++- und Qt-Wiring-Checks bei Pushes und Pull Requests aus. Der Windows-`rea`-Workflow baut und validiert zusätzlich Collector und Client.

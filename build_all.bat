@@ -2,7 +2,7 @@
 rem =====================================================================
 rem build_all.bat - ALLES bauen und sortiert in den Ordner "rea" packen:
 rem
-rem   rea\php    index.php              -> Webserver hochladen
+rem   rea\php    alle PHP-Dateien       -> gemeinsam auf den Webserver hochladen
 rem   rea\proxy  ltu_collector.exe + INI    -> Server-PC (Doppelklick!)
 rem   rea\user   MSFS Live Traffic Utility\ (Client-App)  -> Client-PCs verteilen
 rem   rea\LIESMICH.txt                      -> Anleitung: was wohin
@@ -28,20 +28,25 @@ set "ERR_USER=OK"
 rem page.txt fuer Source-Betrieb/build_exe.bat anlegen, falls es fehlt:
 if not exist "page.txt" > "page.txt" echo %LTU_URL%
 
-rem Ein zentrales Token fuer PHP und Collector vorbereiten:
-if not exist "token.txt" (
+rem Ein zentrales Token fuer PHP und Collector vorbereiten.
+rem Lokale Geheimnisse liegen im Ordner "DO NOT UPLOAD" oder im Projektstamm.
+set "TOKEN_FILE=%~dp0token.txt"
+if not exist "%TOKEN_FILE%" if exist "%~dp0DO NOT UPLOAD\token.txt" set "TOKEN_FILE=%~dp0DO NOT UPLOAD\token.txt"
+if not exist "%TOKEN_FILE%" (
     echo HINWEIS: token.txt fehlt; ein sicheres Zufallstoken wird erzeugt.
     call "%~dp0generate_token.bat" /quiet
     if errorlevel 1 (
         echo FEHLER: token.txt konnte nicht erzeugt werden.
         exit /b 1
     )
+    set "TOKEN_FILE=%~dp0token.txt"
 )
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\apply_build_token.ps1" -TokenFile "%~dp0token.txt" -ValidateOnly
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\apply_build_token.ps1" -TokenFile "%TOKEN_FILE%" -ValidateOnly
 if errorlevel 1 (
     echo FEHLER: token.txt ist ungueltig. Siehe Format-Hinweis oben.
     exit /b 1
 )
+echo Token-Datei: %TOKEN_FILE%
 
 echo.
 echo ============================================
@@ -67,9 +72,13 @@ copy /y "proxy\client_demand.php" "%REA%\php\client_demand.php" >nul
 if errorlevel 1 set "ERR_PHP=FEHLER"
 copy /y "proxy\aircraft_tracks.php" "%REA%\php\aircraft_tracks.php" >nul
 if errorlevel 1 set "ERR_PHP=FEHLER"
+copy /y "proxy\admin_controls.php" "%REA%\php\admin_controls.php" >nul
+if errorlevel 1 set "ERR_PHP=FEHLER"
 copy /y "proxy\ltu_collector.example.ini" "%REA%\proxy\ltu_collector.ini" >nul
 if errorlevel 1 set "ERR_COL=FEHLER"
 copy /y "proxy\credentials.example.json" "%REA%\proxy\credentials.example.json" >nul
+if errorlevel 1 set "ERR_COL=FEHLER"
+copy /y "proxy\planetrack_credentials.example.json" "%REA%\proxy\planetrack_credentials.example.json" >nul
 if errorlevel 1 set "ERR_COL=FEHLER"
 copy /y "proxy\run_collector_watchdog.ps1" "%REA%\proxy\run_collector_watchdog.ps1" >nul
 if errorlevel 1 set "ERR_COL=FEHLER"
@@ -77,7 +86,7 @@ copy /y "proxy\install_collector_task.ps1" "%REA%\proxy\install_collector_task.p
 if errorlevel 1 set "ERR_COL=FEHLER"
 copy /y "proxy\remove_collector_task.ps1" "%REA%\proxy\remove_collector_task.ps1" >nul
 if errorlevel 1 set "ERR_COL=FEHLER"
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\apply_build_token.ps1" -TokenFile "%~dp0token.txt" -PhpFile "%REA%\php\index.php" -IniFile "%REA%\proxy\ltu_collector.ini"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\apply_build_token.ps1" -TokenFile "%TOKEN_FILE%" -PhpFile "%REA%\php\index.php" -IniFile "%REA%\proxy\ltu_collector.ini"
 if errorlevel 1 (
     echo FEHLER: Das zentrale Token konnte nicht in PHP und Collector-INI geschrieben werden.
     exit /b 1
@@ -167,16 +176,17 @@ echo [5/5] LIESMICH.txt ...
     echo LIESMICH - was wohin?
     echo =====================
     echo.
-    echo 1^) rea\php\index.php  ^(PHP + Statusseite^)
-    echo    -^> Als index.php auf den Webserver hochladen, in den Ordner:
-    echo       http://dnd.59-seconds.com/ltu/
-    echo       Gemeinsames Token kommt aus token.txt im Projektordner und
-    echo       ist schon in PHP und ltu_collector.ini eingetragen.
-    echo       token.txt bleibt privat und wird nicht mit ausgeliefert.
+    echo 1^) rea\php\  ^(PHP-Webrelay^)
+    echo    -^> Alle PHP-Dateien aus diesem Ordner gemeinsam auf den Webhost kopieren:
+    echo       index.php, client_demand.php, aircraft_tracks.php, admin_controls.php
+    echo       Eigener Host, beispielhaft: http://your-server.example/index.php
+    echo       Proxy-URL vor dem Build in LTU_URL und in der Collector-INI anpassen.
+    echo       Gemeinsames Token kommt aus token.txt ^(Projektordner oder
+    echo       "DO NOT UPLOAD"^) und ist schon in PHP und ltu_collector.ini
+    echo       eingetragen; die Datei wird nicht mit ausgeliefert.
     echo       Nach einer Token-Aenderung build_all.bat erneut ausfuehren.
-    echo       Der Ordner muss beschreibbar sein. Test danach:
-    echo       http://dnd.59-seconds.com/ltu/ oeffnen = Statusseite
-    echo       ^(ohne ?action zeigt die PHP automatisch die Statusseite^).
+    echo       Der Ordner muss beschreibbar sein. Die Statusseite erreichen Sie
+    echo       unter http://your-server.example/ ^(Beispieladresse ersetzen^).
     echo.
     echo 2^) rea\proxy\  ^(Server-PC^)
     echo    -^> Kompletten Ordner auf den Server-PC kopieren und
@@ -191,7 +201,12 @@ echo [5/5] LIESMICH.txt ...
     echo       OpenSky OAuth2 ist optional und nur fuer diesen Server-PC:
     echo       credentials.example.json nach credentials.json kopieren und
     echo       einmalig die OpenSky clientId und clientSecret eintragen.
-    echo       credentials.json niemals an Clients verteilen oder committen.
+    echo       PlaneTrack ist die optionale vierte Quelle nach adsb.lol, adsb.fi
+    echo       und OpenSky: planetrack_credentials.example.json nach
+    echo       planetrack_credentials.json kopieren und den API-Key eintragen.
+    echo       Beide Credential-Dateien nur lokal auf dem Collector-PC speichern,
+    echo       Dateirechte beschraenken und niemals an Clients/Webspace verteilen
+    echo       oder committen. PlaneTrack-Key bleibt aus Logs und Status heraus.
     echo       Token und OAuth-Zugangsdaten bleiben getrennt; Tokens erneuert
     echo       der Collector automatisch. OpenSky ist nur fuer Forschung und
     echo       nicht-kommerzielle Nutzung; mindestens 120 s globales Intervall.
